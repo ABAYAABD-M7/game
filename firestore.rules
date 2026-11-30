@@ -1,0 +1,204 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'totalXp', 'level', 'played', 'wins', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'totalXp', 'level', 'played', 'wins', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && data.totalXp is int && data.totalXp >= 0 && data.totalXp <= 10000000
+        && data.level is int && data.level >= 1 && data.level <= 500
+        && data.played is int && data.played >= 0 && data.played <= 1000000
+        && data.wins is int && data.wins >= 0 && data.wins <= data.played
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLeaderboardEntry(data, entryId) {
+      return data.keys().hasAll(['uid', 'displayName', 'totalPoints', 'gamesPlayed', 'wins', 'avatar', 'badgeEn', 'badgeAr', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'totalPoints', 'gamesPlayed', 'wins', 'avatar', 'badgeEn', 'badgeAr', 'updatedAt'])
+        && data.uid is string && data.uid == entryId && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60
+        && data.totalPoints is int && data.totalPoints >= 0 && data.totalPoints <= 10000000
+        && data.gamesPlayed is int && data.gamesPlayed >= 0 && data.gamesPlayed <= 1000000
+        && data.wins is int && data.wins >= 0 && data.wins <= data.gamesPlayed
+        && data.avatar is string && data.avatar.size() >= 1 && data.avatar.size() <= 16
+        && data.badgeEn is string && data.badgeEn.size() >= 1 && data.badgeEn.size() <= 40
+        && data.badgeAr is string && data.badgeAr.size() >= 1 && data.badgeAr.size() <= 60
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMissionRecord(data, userId) {
+      return data.keys().hasAll(['uid', 'dateKey', 'missionId', 'current', 'target', 'completed', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'dateKey', 'missionId', 'current', 'target', 'completed', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.dateKey is string && data.dateKey.size() == 10 && data.dateKey.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.missionId is string && isValidId(data.missionId) && data.missionId.size() <= 64
+        && data.current is int && data.current >= 0 && data.current <= 1000
+        && data.target is int && data.target >= 1 && data.target <= 1000
+        && data.completed is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAiCreation(data, userId) {
+      return data.keys().hasAll(['uid', 'kind', 'model', 'prompt', 'summary', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'kind', 'model', 'prompt', 'summary', 'createdAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.kind in ['chat', 'image', 'music', 'video', 'transcript']
+        && data.model is string && data.model.size() >= 1 && data.model.size() <= 80
+        && data.prompt is string && data.prompt.size() >= 1 && data.prompt.size() <= 1000
+        && data.summary is string && data.summary.size() <= 2000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAchievementRecord(data, userId, achievementId) {
+      return data.keys().hasAll(['uid', 'achievementId', 'xpReward', 'unlockedAt'])
+        && data.keys().hasOnly(['uid', 'achievementId', 'xpReward', 'unlockedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.achievementId is string && data.achievementId == achievementId && isValidId(data.achievementId) && data.achievementId.size() <= 64
+        && data.xpReward is int && data.xpReward >= 0 && data.xpReward <= 5000
+        && data.unlockedAt is timestamp;
+    }
+
+    // Private User Profiles (PII isolated to owner)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'totalXp', 'level', 'played', 'wins', 'updatedAt']);
+      allow delete: if false;
+
+      // Per-user Daily Missions
+      match /missions/{missionKey} {
+        allow get: if isValidId(userId) && isValidId(missionKey) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(missionKey)
+          && isOwner(userId)
+          && isValidMissionRecord(incoming(), userId)
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(missionKey)
+          && isOwner(userId)
+          && isValidMissionRecord(incoming(), userId)
+          && incoming().uid == existing().uid
+          && incoming().dateKey == existing().dateKey
+          && incoming().missionId == existing().missionId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['current', 'completed', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      // Per-user AI Studio Creation Logs
+      match /creations/{creationId} {
+        allow get: if isValidId(userId) && isValidId(creationId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(creationId)
+          && isOwner(userId)
+          && isValidAiCreation(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(creationId) && isOwner(userId);
+      }
+
+      // Per-user Unlocked Achievements
+      match /achievements/{achievementId} {
+        allow get: if isValidId(userId) && isValidId(achievementId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(achievementId)
+          && isOwner(userId)
+          && isValidAchievementRecord(incoming(), userId, achievementId)
+          && incoming().unlockedAt == request.time;
+        allow update: if false;
+        allow delete: if false;
+      }
+    }
+
+    // Public Non-PII Leaderboard (each user owns their own entryId == uid)
+    match /leaderboard/{entryId} {
+      allow get: if isValidId(entryId);
+      allow list: if request.query.limit <= 50;
+      allow create: if isVerifiedUser()
+        && isValidId(entryId)
+        && entryId == request.auth.uid
+        && isValidLeaderboardEntry(incoming(), entryId)
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(entryId)
+        && entryId == request.auth.uid
+        && isValidLeaderboardEntry(incoming(), entryId)
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'totalPoints', 'gamesPlayed', 'wins', 'avatar', 'badgeEn', 'badgeAr', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    function isValidChatMessage(data) {
+      return data.keys().hasAll(['uid', 'senderName', 'text', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'senderName', 'text', 'createdAt'])
+        && data.uid is string && isValidId(data.uid)
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 80
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    // Public Real-Time Chat Messages
+    match /chatMessages/{messageId} {
+      allow get, list: if request.query.limit <= 50;
+      allow create: if isVerifiedUser()
+        && incoming().uid == request.auth.uid
+        && isValidChatMessage(incoming())
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}
+

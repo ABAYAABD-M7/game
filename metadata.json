@@ -1,0 +1,6 @@
+{
+  "name": "Bawabat Al-A'ab Ilyas / بوابة ألعاب إلياس",
+  "description": "Bilingual Arabic and English interactive game portal with email auth, light/dark themes, XO with 5s AI delay, and extensive team trivia.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

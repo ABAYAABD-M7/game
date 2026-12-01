@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { LeaderboardEntry, getGlobalLeaderboard } from '../utils/leaderboard';
 import { fetchCloudLeaderboard } from '../lib/firestoreSync';
 import { Trophy, X, Sparkles, RefreshCw, UserCheck } from 'lucide-react';
+import { PlayerNameBadge } from './PlayerNameBadge';
 
 interface LeaderboardModalProps {
   isOpen: boolean;
@@ -9,6 +10,7 @@ interface LeaderboardModalProps {
   lang: 'en' | 'ar';
   theme: string;
   currentUser: string | null;
+  profileLevel?: number;
 }
 
 export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
@@ -17,6 +19,7 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
   lang,
   theme,
   currentUser,
+  profileLevel = 1,
 }) => {
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
   const [loadingCloud, setLoadingCloud] = useState(false);
@@ -192,7 +195,12 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
                       <span className="text-base shrink-0">{player.avatar}</span>
-                      <h4 className="font-bold text-sm truncate">{player.name}</h4>
+                      <PlayerNameBadge
+                        name={player.name}
+                        level={isUser ? profileLevel : player.id === 'user_1' ? 100 : 1}
+                        compact
+                        nameClassName="font-bold text-sm"
+                      />
                       {isUser && (
                         <span className="px-1.5 py-0.2 rounded text-[10px] bg-amber-500 text-slate-950 font-black">
                           YOU

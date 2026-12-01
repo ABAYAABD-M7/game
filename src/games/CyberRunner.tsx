@@ -1,9 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Language } from '../locales/translations';
 import { sfx } from '../utils/audio';
-import { Zap, Play, RotateCcw, Trophy, Pause } from 'lucide-react';
+import { DIFFICULTY_CONFIGS, GamePowerUpProps } from '../utils/storeAndDifficulty';
+import {
+  MAX_GAME_LEVEL,
+  calculateStageRewardPoints,
+  getStageDifficultyParams,
+} from '../utils/stageProgression';
+import { Zap, Play, RotateCcw, Trophy, Pause, ArrowRight } from 'lucide-react';
 
-interface CyberRunnerProps {
+interface CyberRunnerProps extends GamePowerUpProps {
   lang: Language;
   theme?: string;
   bestScore: number;
@@ -24,17 +30,35 @@ export const CyberRunner: React.FC<CyberRunnerProps> = ({
   theme,
   bestScore,
   onRecordScore,
+  difficulty = 'medium',
+  scoreMultiplier = 1,
+  isTimeFrozen = false,
+  hintTick = 0,
+  skipTick = 0,
+  extraTimeTick = 0,
+  currentLevel = 1,
+  onSelectStage,
 }) => {
   const isAr = lang === 'ar';
   const isLight = theme === 'light';
+  const diffCfg = DIFFICULTY_CONFIGS[difficulty];
+  const stageParams = getStageDifficultyParams(currentLevel);
+  const stageReward = calculateStageRewardPoints(currentLevel, scoreMultiplier);
+  const goalDistance = 85 + (currentLevel - 1) * 9;
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [phase, setPhase] = useState<'title' | 'playing' | 'paused' | 'gameover'>('title');
+  const [stageWon, setStageWon] = useState(false);
+  const [distancePct, setDistancePct] = useState(0);
   const [score, setScore] = useState(0);
   const [orbsCount, setOrbsCount] = useState(0);
 
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
+  const frozenRef = useRef(isTimeFrozen);
+  frozenRef.current = isTimeFrozen;
+  const speedScaleRef = useRef(stageParams.speedScale * diffCfg.speedMultiplier);
+  speedScaleRef.current = stageParams.speedScale * diffCfg.speedMultiplier;
 
   const simRef = useRef({
     py: 230,
@@ -45,9 +69,8 @@ export const CyberRunner: React.FC<CyberRunnerProps> = ({
     grounded: true,
     squashX: 1,
     squashY: 1,
-    speed: 250,
+    speed: 245,
     distance: 0,
-    orbBonus: 0,
     orbs: 0,
     spawnTimer: 0.9,
     obstacles: [] as Obstacle[],
@@ -70,18 +93,46 @@ export const CyberRunner: React.FC<CyberRunnerProps> = ({
       grounded: true,
       squashX: 1,
       squashY: 1,
-      speed: 260,
+      speed: Math.round(240 * speedScaleRef.current),
       distance: 0,
-      orbBonus: 0,
       orbs: 0,
-      spawnTimer: 0.85,
+      spawnTimer: 0.9,
       obstacles: [],
       reported: false,
     };
+    setStageWon(false);
+    setDistancePct(0);
     setScore(0);
     setOrbsCount(0);
     setPhase('playing');
   };
+
+  useEffect(() => {
+    setStageWon(false);
+    setDistancePct(0);
+    setScore(0);
+    setOrbsCount(0);
+    setPhase('title');
+  }, [currentLevel]);
+
+  // Power-ups: Hint clears active spikes, Skip completes stage obstacle dash, Extra Time slows speed
+  useEffect(() => {
+    if (hintTick > 0 && phase === 'playing') {
+      simRef.current.obstacles = simRef.current.obstacles.filter((o) => o.kind !== 'spike');
+    }
+  }, [hintTick, phase]);
+
+  useEffect(() => {
+    if (skipTick > 0 && phase === 'playing') {
+      simRef.current.distance = goalDistance;
+    }
+  }, [skipTick, phase, goalDistance]);
+
+  useEffect(() => {
+    if (extraTimeTick > 0 && phase === 'playing') {
+      simRef.current.speed = Math.max(195, simRef.current.speed * 0.72);
+    }
+  }, [extraTimeTick, phase]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -105,7 +156,7 @@ export const CyberRunner: React.FC<CyberRunnerProps> = ({
 
     let rafId = 0;
     let lastTime = performance.now();
-    let lastReportedScore = -1;
+    let lastPct = -1;
     const canvas = canvasRef.current;
     const ctx = canvas?.getContext('2d');
     const groundY = 266;
@@ -117,8 +168,10 @@ export const CyberRunner: React.FC<CyberRunnerProps> = ({
       lastTime = now;
 
       const s = simRef.current;
-      s.speed = Math.min(480, s.speed + dt * 7);
-      s.distance += s.speed * dt * 0.15;
+      const speedCap = Math.round(520 * speedScaleRef.current);
+      const freezeFactor = frozenRef.current ? 0.45 : 1;
+      s.speed = Math.min(speedCap, s.speed + dt * 6 * speedScaleRef.current);
+      s.distance += s.speed * freezeFactor * dt * 0.14;
 
       // Coyote time & jump buffer
       if (s.grounded) {
@@ -142,11 +195,9 @@ export const CyberRunner: React.FC<CyberRunnerProps> = ({
         }
       }
 
-      // Gravity
       s.vy += 1420 * dt;
       s.py += s.vy * dt;
 
-      // Platform landing checks
       let landedOnPlatform = false;
       for (const ob of s.obstacles) {
         if (ob.kind !== 'platform') continue;
@@ -177,15 +228,16 @@ export const CyberRunner: React.FC<CyberRunnerProps> = ({
       s.squashX += (1 - s.squashX) * damp;
       s.squashY += (1 - s.squashY) * damp;
 
-      // Spawn obstacles & orbs
+      // Spawn obstacles & orbs — spawn rate scales cleanly with level
       s.spawnTimer -= dt;
       if (s.spawnTimer <= 0) {
-        s.spawnTimer = 0.85 + Math.random() * 0.75;
+        const minGap = Math.max(0.55, 1.05 - stageParams.progressT * 0.42);
+        s.spawnTimer = minGap + Math.random() * 0.65;
         const roll = Math.random();
-        if (roll < 0.48) {
-          const h = 28 + Math.random() * 18;
+        if (roll < 0.5) {
+          const h = 26 + Math.random() * 18;
           s.obstacles.push({ x: 740, y: groundY - h, w: 24, h, kind: 'spike' });
-          if (Math.random() < 0.65) {
+          if (Math.random() < 0.6) {
             s.obstacles.push({ x: 744, y: groundY - 108, w: 18, h: 18, kind: 'orb' });
           }
         } else if (roll < 0.82) {
@@ -197,11 +249,10 @@ export const CyberRunner: React.FC<CyberRunnerProps> = ({
         }
       }
 
-      // Move & collide
       let hitHazard = false;
       const kept: Obstacle[] = [];
       for (const ob of s.obstacles) {
-        ob.x -= s.speed * dt;
+        ob.x -= s.speed * freezeFactor * dt;
         if (ob.x + ob.w < -40) continue;
 
         if (ob.kind === 'orb' && !ob.collected) {
@@ -212,7 +263,6 @@ export const CyberRunner: React.FC<CyberRunnerProps> = ({
             s.py + playerSize > ob.y;
           if (overlap) {
             ob.collected = true;
-            s.orbBonus += 75;
             s.orbs += 1;
             setOrbsCount(s.orbs);
             sfx.playSuccess();
@@ -234,13 +284,12 @@ export const CyberRunner: React.FC<CyberRunnerProps> = ({
       }
       s.obstacles = kept;
 
-      const totalScore = Math.round(s.distance) + s.orbBonus;
-      if (totalScore !== lastReportedScore) {
-        lastReportedScore = totalScore;
-        setScore(totalScore);
+      const pct = Math.min(100, Math.round((s.distance / goalDistance) * 100));
+      if (pct !== lastPct) {
+        lastPct = pct;
+        setDistancePct(pct);
       }
 
-      // Render
       if (canvas && ctx) {
         const w = canvas.width;
         const h = canvas.height;
@@ -249,7 +298,6 @@ export const CyberRunner: React.FC<CyberRunnerProps> = ({
         ctx.fillStyle = isLight ? '#f8fafc' : '#060a14';
         ctx.fillRect(0, 0, w, h);
 
-        // Subtle scrolling desert grid lines
         ctx.strokeStyle = isLight ? '#e2e8f0' : '#0f172a';
         ctx.lineWidth = 1;
         const offset = (s.distance * 5) % 48;
@@ -260,7 +308,6 @@ export const CyberRunner: React.FC<CyberRunnerProps> = ({
           ctx.stroke();
         }
 
-        // Ground strip
         ctx.fillStyle = isLight ? '#cbd5e1' : '#0f172a';
         ctx.fillRect(0, groundY, w, h - groundY);
         ctx.strokeStyle = '#10b981';
@@ -270,7 +317,6 @@ export const CyberRunner: React.FC<CyberRunnerProps> = ({
         ctx.lineTo(w, groundY);
         ctx.stroke();
 
-        // Obstacles & Orbs
         for (const ob of s.obstacles) {
           if (ob.kind === 'spike') {
             ctx.fillStyle = '#f43f5e';
@@ -291,7 +337,6 @@ export const CyberRunner: React.FC<CyberRunnerProps> = ({
           }
         }
 
-        // Player with squash & stretch
         ctx.save();
         const cx = playerX + playerSize / 2;
         const by = s.py + playerSize;
@@ -304,12 +349,26 @@ export const CyberRunner: React.FC<CyberRunnerProps> = ({
         ctx.restore();
       }
 
-      if (hitHazard) {
-        sfx.playError();
+      if (s.distance >= goalDistance) {
+        sfx.playSuccess();
+        setStageWon(true);
+        setScore(stageReward);
         setPhase('gameover');
         if (!s.reported) {
           s.reported = true;
-          onRecordScore(totalScore, totalScore >= 400);
+          onRecordScore(stageReward, true);
+        }
+        return;
+      }
+
+      if (hitHazard) {
+        sfx.playError();
+        setStageWon(false);
+        setScore(0);
+        setPhase('gameover');
+        if (!s.reported) {
+          s.reported = true;
+          onRecordScore(0, false);
         }
         return;
       }
@@ -319,7 +378,7 @@ export const CyberRunner: React.FC<CyberRunnerProps> = ({
 
     rafId = window.requestAnimationFrame(loop);
     return () => window.cancelAnimationFrame(rafId);
-  }, [phase, isLight, onRecordScore]);
+  }, [phase, isLight, onRecordScore, goalDistance, stageReward, stageParams.progressT]);
 
   const cardBg = isLight
     ? 'bg-white border-slate-200 text-slate-900'
@@ -339,18 +398,18 @@ export const CyberRunner: React.FC<CyberRunnerProps> = ({
               </h2>
               <p className={`text-xs ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
                 {isAr
-                  ? 'اقفز فوق الأشواك (قفزة مزدوجة متاحة) واجمع الكرات الذهبية'
-                  : 'Jump & double-jump across neon platforms and collect energy orbs'}
+                  ? `المرحلة ${currentLevel}/${MAX_GAME_LEVEL} · الهدف: ${goalDistance}م · المكافأة: +${stageReward} نقطة`
+                  : `Stage ${currentLevel}/${MAX_GAME_LEVEL} · Goal: ${goalDistance}m · Reward: +${stageReward} pts`}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2.5" dir="ltr">
             <div className={`px-3 py-1.5 rounded-xl border text-xs font-bold tabular-nums ${isLight ? 'bg-slate-100 border-slate-200' : 'bg-slate-900 border-slate-800'}`}>
-              BEST: <span className="text-amber-400">{Math.max(bestScore, score)}</span>
+              DIST: <span className="text-emerald-400">{distancePct}%</span>
             </div>
             <div className={`px-3 py-1.5 rounded-xl border text-xs font-bold tabular-nums ${isLight ? 'bg-slate-100 border-slate-200' : 'bg-slate-900 border-slate-800'}`}>
-              SCORE: <span className="text-emerald-400">{score}</span>
+              BEST: <span className="text-amber-400">{Math.max(bestScore, score)}</span>
             </div>
             {phase === 'playing' && (
               <button
@@ -383,12 +442,12 @@ export const CyberRunner: React.FC<CyberRunnerProps> = ({
               className="absolute inset-0 flex flex-col items-center justify-center bg-slate-950/85 text-white p-6 text-center"
             >
               <h3 className="text-2xl font-black mb-2">
-                {isAr ? 'انطلق في مسار النيون' : 'Dash Across the Neon Dunes'}
+                {isAr ? `المرحلة ${currentLevel}: مسار النيون` : `Stage ${currentLevel}: Neon Dash`}
               </h3>
               <p className="text-xs text-slate-300 mb-5">
                 {isAr
-                  ? 'مسافة / سهم للأعلى / نقر للقفز والقفز المزدوج'
-                  : 'Space / Arrow Up / Tap to Jump & Double-Jump · Esc to Pause'}
+                  ? `اقطع مسافة ${goalDistance} متر عبر الأشواك للانتقال للمرحلة التالية (+${stageReward} نقطة)`
+                  : `Clear ${goalDistance}m across neon spikes to unlock Stage ${Math.min(MAX_GAME_LEVEL, currentLevel + 1)} (+${stageReward} pts)`}
               </p>
               <button
                 type="button"
@@ -397,7 +456,7 @@ export const CyberRunner: React.FC<CyberRunnerProps> = ({
                 className="px-7 py-3.5 rounded-2xl bg-gradient-to-r from-emerald-500 to-cyan-500 text-slate-950 font-black text-sm inline-flex items-center gap-2 transition"
               >
                 <Play className="w-4 h-4 fill-slate-950" />
-                <span>{isAr ? 'ابدأ الجري' : 'Start Runner'}</span>
+                <span>{isAr ? `ابدأ المرحلة ${currentLevel}` : `Start Stage ${currentLevel}`}</span>
               </button>
             </div>
           )}
@@ -432,22 +491,41 @@ export const CyberRunner: React.FC<CyberRunnerProps> = ({
               onClick={(e) => e.stopPropagation()}
               className="absolute inset-0 flex flex-col items-center justify-center bg-slate-950/90 text-white p-6 text-center"
             >
-              <Trophy className="w-11 h-11 text-amber-400 mb-2" />
+              <Trophy className={`w-11 h-11 mb-2 ${stageWon ? 'text-emerald-400' : 'text-rose-400'}`} />
               <h3 className="text-2xl font-black mb-1">
-                {isAr ? 'انتهى السباق!' : 'Run Complete!'}
+                {stageWon
+                  ? isAr
+                    ? `اكتملت المرحلة ${currentLevel}! (+${stageReward} نقطة)`
+                    : `Stage ${currentLevel} Cleared! (+${stageReward} pts)`
+                  : isAr
+                  ? 'اصطدام! حاول مجدداً'
+                  : 'Crashed! Try Again'}
               </h3>
               <p className="text-sm text-slate-300 mb-4">
-                {score} pts · {orbsCount} orbs
+                {distancePct}% · {orbsCount} orbs
               </p>
-              <button
-                type="button"
-                data-start="true"
-                onClick={startGame}
-                className="px-6 py-3 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-sm inline-flex items-center gap-2 transition"
-              >
-                <RotateCcw className="w-4 h-4" />
-                <span>{isAr ? 'حاول مجدداً' : 'Play Again'}</span>
-              </button>
+              <div className="flex flex-wrap items-center justify-center gap-3">
+                {stageWon && currentLevel < MAX_GAME_LEVEL && onSelectStage && (
+                  <button
+                    type="button"
+                    data-testid="next-stage-btn"
+                    onClick={() => onSelectStage(currentLevel + 1)}
+                    className="px-6 py-3 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-sm inline-flex items-center gap-2 transition"
+                  >
+                    <span>{isAr ? `المرحلة ${currentLevel + 1}` : `Next Stage (${currentLevel + 1})`}</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-start="true"
+                  onClick={startGame}
+                  className="px-6 py-3 rounded-2xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-sm inline-flex items-center gap-2 transition"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                  <span>{isAr ? 'أعد المحاولة' : 'Replay Stage'}</span>
+                </button>
+              </div>
             </div>
           )}
         </div>

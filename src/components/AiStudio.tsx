@@ -101,7 +101,9 @@ export const AiStudio: React.FC<AiStudioProps> = ({
   const [imageError, setImageError] = useState('');
 
   // --- Music Studio State ---
-  const [musicPrompt, setMusicPrompt] = useState('');
+  const [musicPrompt, setMusicPrompt] = useState(
+    'High-energy electronic music fused with Gnawa rhythms and Moroccan trap beats, instrumental backing track suitable for an action-packed gaming website, modern and engaging.'
+  );
   const [musicModel, setMusicModel] = useState<MusicModelId>('lyria-3-clip-preview');
   const [musicRefImage, setMusicRefImage] = useState<{ base64: string; mimeType: string; preview: string } | null>(null);
   const [musicAudioUrl, setMusicAudioUrl] = useState<string | null>(null);
@@ -917,9 +919,18 @@ export const AiStudio: React.FC<AiStudioProps> = ({
             </div>
 
             <div>
-              <label htmlFor="music-prompt" className="block text-xs font-bold text-slate-400 mb-1.5">
-                {isArabic ? 'وصف اللحن والآلات والمزاج' : 'Musical Prompt (Genre, Instruments, Mood)'}
-              </label>
+              <div className="flex items-center justify-between mb-1.5">
+                <label htmlFor="music-prompt" className="block text-xs font-bold text-slate-400">
+                  {isArabic ? 'وصف اللحن والآلات والمزاج' : 'Musical Prompt (Genre, Instruments, Mood)'}
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setMusicPrompt('High-energy electronic music fused with Gnawa rhythms and Moroccan trap beats, instrumental backing track suitable for an action-packed gaming website, modern and engaging.')}
+                  className="text-[10px] text-cyan-400 hover:underline font-bold"
+                >
+                  {isArabic ? '✨ تحميل إيقاعات غناوة تراب' : '✨ Load Gnawa Trap Preset'}
+                </button>
+              </div>
               <textarea
                 id="music-prompt"
                 rows={3}

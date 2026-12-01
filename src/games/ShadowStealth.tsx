@@ -1,9 +1,16 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Language } from '../locales/translations';
 import { sfx } from '../utils/audio';
+import { DIFFICULTY_CONFIGS, GamePowerUpProps } from '../utils/storeAndDifficulty';
+import {
+  MAX_GAME_LEVEL,
+  calculateStageRewardPoints,
+  clampStageLevel,
+  getStageDifficultyParams,
+} from '../utils/stageProgression';
 import { Eye, Play, RotateCcw, Trophy, ArrowUp, ArrowDown, ArrowLeft, ArrowRight } from 'lucide-react';
 
-interface ShadowStealthProps {
+interface ShadowStealthProps extends GamePowerUpProps {
   lang: Language;
   theme?: string;
   bestScore: number;
@@ -21,65 +28,149 @@ interface Guard {
   angle: number;
 }
 
+function buildStealthLayout(level: number) {
+  const lv = clampStageLevel(level);
+  const coreCount = lv <= 10 ? 2 : lv <= 25 ? 3 : lv <= 40 ? 4 : 5;
+  const guardCount = lv <= 8 ? 2 : lv <= 22 ? 3 : lv <= 38 ? 4 : 5;
+
+  const coreSpots = [
+    { x: 210, y: 72 },
+    { x: 400, y: 265 },
+    { x: 540, y: 80 },
+    { x: 280, y: 215 },
+    { x: 510, y: 245 },
+  ];
+  const cores = coreSpots.slice(0, coreCount).map((c, idx) => ({
+    x: Math.max(85, Math.min(620, c.x + ((lv * (idx + 3) * 11) % 36) - 18)),
+    y: Math.max(45, Math.min(285, c.y + ((lv * (idx + 5) * 13) % 30) - 15)),
+    taken: false,
+  }));
+
+  const guardSpots: Guard[] = [
+    { x: 200, y: 180, baseX: 200, baseY: 180, dx: 0, dy: 75, phase: 0, angle: 0 },
+    { x: 380, y: 120, baseX: 380, baseY: 120, dx: 85, dy: 0, phase: 1.5, angle: Math.PI / 2 },
+    { x: 540, y: 205, baseX: 540, baseY: 205, dx: 0, dy: 75, phase: 3.1, angle: Math.PI },
+    { x: 270, y: 95, baseX: 270, baseY: 95, dx: 65, dy: 0, phase: 0.9, angle: 0.4 },
+    { x: 465, y: 125, baseX: 465, baseY: 125, dx: 55, dy: 50, phase: 2.2, angle: 2.1 },
+  ];
+
+  return {
+    cores,
+    guards: guardSpots.slice(0, guardCount).map((g, i) => ({
+      ...g,
+      phase: g.phase + (lv * 0.25 + i * 0.15),
+    })),
+  };
+}
+
 export const ShadowStealth: React.FC<ShadowStealthProps> = ({
   lang,
   theme,
   bestScore,
   onRecordScore,
+  difficulty = 'medium',
+  scoreMultiplier = 1,
+  isTimeFrozen = false,
+  hintTick = 0,
+  skipTick = 0,
+  currentLevel = 1,
+  onSelectStage,
 }) => {
   const isAr = lang === 'ar';
   const isLight = theme === 'light';
+  const diffCfg = DIFFICULTY_CONFIGS[difficulty];
+  const stageParams = getStageDifficultyParams(currentLevel);
+  const stageReward = calculateStageRewardPoints(currentLevel, scoreMultiplier);
+  const baseCone = 80 + stageParams.progressT * 46;
+  const coneDist = Math.round(
+    baseCone * (difficulty === 'easy' ? 0.85 : difficulty === 'challenging' ? 1.15 : 1.0)
+  );
+
+  const initialLayout = useMemo(() => buildStealthLayout(currentLevel), [currentLevel]);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [phase, setPhase] = useState<'title' | 'playing' | 'gameover'>('title');
   const [won, setWon] = useState(false);
   const [coresCollected, setCoresCollected] = useState(0);
   const [score, setScore] = useState(0);
+  const [showRadar, setShowRadar] = useState(false);
+
+  const frozenRef = useRef(isTimeFrozen);
+  frozenRef.current = isTimeFrozen;
+  const radarRef = useRef(showRadar);
+  radarRef.current = showRadar;
 
   const keysRef = useRef<Set<string>>(new Set());
   const stateRef = useRef({
     px: 48,
     py: 260,
-    cores: [
-      { x: 210, y: 72, taken: false },
-      { x: 400, y: 265, taken: false },
-      { x: 540, y: 80, taken: false },
-    ],
+    cores: initialLayout.cores.map((c) => ({ ...c })),
     exit: { x: 660, y: 170, r: 22 },
-    guards: [
-      { x: 200, y: 180, baseX: 200, baseY: 180, dx: 0, dy: 75, phase: 0, angle: 0 },
-      { x: 380, y: 120, baseX: 380, baseY: 120, dx: 90, dy: 0, phase: 1.5, angle: Math.PI / 2 },
-      { x: 540, y: 205, baseX: 540, baseY: 205, dx: 0, dy: 75, phase: 3.1, angle: Math.PI },
-    ] as Guard[],
+    guards: initialLayout.guards.map((g) => ({ ...g })),
     elapsed: 0,
     reported: false,
   });
 
-  const startGame = () => {
-    sfx.playClick();
+  useEffect(() => {
     keysRef.current.clear();
+    const layout = buildStealthLayout(currentLevel);
     stateRef.current = {
       px: 48,
       py: 260,
-      cores: [
-        { x: 210, y: 72, taken: false },
-        { x: 400, y: 265, taken: false },
-        { x: 540, y: 80, taken: false },
-      ],
+      cores: layout.cores,
       exit: { x: 660, y: 170, r: 22 },
-      guards: [
-        { x: 200, y: 180, baseX: 200, baseY: 180, dx: 0, dy: 75, phase: 0, angle: 0 },
-        { x: 380, y: 120, baseX: 380, baseY: 120, dx: 90, dy: 0, phase: 1.5, angle: Math.PI / 2 },
-        { x: 540, y: 205, baseX: 540, baseY: 205, dx: 0, dy: 75, phase: 3.1, angle: Math.PI },
-      ],
+      guards: layout.guards,
       elapsed: 0,
       reported: false,
     };
     setWon(false);
     setCoresCollected(0);
     setScore(0);
+    setShowRadar(false);
+    setPhase('title');
+  }, [currentLevel]);
+
+  const startGame = () => {
+    sfx.playClick();
+    keysRef.current.clear();
+    const layout = buildStealthLayout(currentLevel);
+    stateRef.current = {
+      px: 48,
+      py: 260,
+      cores: layout.cores,
+      exit: { x: 660, y: 170, r: 22 },
+      guards: layout.guards,
+      elapsed: 0,
+      reported: false,
+    };
+    setWon(false);
+    setCoresCollected(0);
+    setScore(0);
+    setShowRadar(false);
     setPhase('playing');
   };
+
+  // Hint: draw radar path to nearest uncollected core / exit
+  useEffect(() => {
+    if (hintTick > 0 && phase === 'playing') {
+      setShowRadar(true);
+    }
+  }, [hintTick, phase]);
+
+  // Skip: remotely collect 1 remaining core (or extract if all collected)
+  useEffect(() => {
+    if (skipTick > 0 && phase === 'playing') {
+      const nextCore = stateRef.current.cores.find((c) => !c.taken);
+      if (nextCore) {
+        nextCore.taken = true;
+        sfx.playSuccess();
+        setCoresCollected(stateRef.current.cores.filter((c) => c.taken).length);
+      } else {
+        stateRef.current.px = stateRef.current.exit.x;
+        stateRef.current.py = stateRef.current.exit.y;
+      }
+    }
+  }, [skipTick, phase]);
 
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
@@ -121,9 +212,10 @@ export const ShadowStealth: React.FC<ShadowStealthProps> = ({
       const dt = Math.min(0.05, (now - lastTime) / 1000);
       lastTime = now;
       const st = stateRef.current;
-      st.elapsed += dt;
+      if (!frozenRef.current) {
+        st.elapsed += dt * diffCfg.speedMultiplier * stageParams.speedScale;
+      }
 
-      // Player Movement
       let mx = 0;
       let my = 0;
       const keys = keysRef.current;
@@ -148,7 +240,6 @@ export const ShadowStealth: React.FC<ShadowStealthProps> = ({
       if (!hitsWall(nextX, st.py)) st.px = nextX;
       if (!hitsWall(st.px, nextY)) st.py = nextY;
 
-      // Collect cores
       let takenCount = 0;
       for (const c of st.cores) {
         if (!c.taken && Math.hypot(st.px - c.x, st.py - c.y) < 22) {
@@ -159,18 +250,18 @@ export const ShadowStealth: React.FC<ShadowStealthProps> = ({
       }
       setCoresCollected(takenCount);
 
-      // Update guards & check vision cone detection
       let detected = false;
       for (const g of st.guards) {
-        const wave = Math.sin(st.elapsed * 1.4 + g.phase);
+        const wave = Math.sin(st.elapsed * 1.35 + g.phase);
         g.x = g.baseX + g.dx * wave;
         g.y = g.baseY + g.dy * wave;
-        g.angle = st.elapsed * 1.3 + g.phase;
+        g.angle = st.elapsed * 1.25 + g.phase;
 
+        if (frozenRef.current) continue;
         const dx = st.px - g.x;
         const dy = st.py - g.y;
         const dist = Math.hypot(dx, dy);
-        if (dist < 108) {
+        if (dist < coneDist) {
           const angleToPlayer = Math.atan2(dy, dx);
           let diff = Math.abs(angleToPlayer - g.angle) % (Math.PI * 2);
           if (diff > Math.PI) diff = Math.PI * 2 - diff;
@@ -180,39 +271,47 @@ export const ShadowStealth: React.FC<ShadowStealthProps> = ({
         }
       }
 
-      // Check extraction
       const extracted =
         takenCount === st.cores.length &&
         Math.hypot(st.px - st.exit.x, st.py - st.exit.y) < st.exit.r + 10;
 
-      // Render
       if (canvas && ctx) {
         ctx.clearRect(0, 0, canvas.width, canvas.height);
         ctx.fillStyle = isLight ? '#e2e8f0' : '#050814';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-        // Walls
         ctx.fillStyle = isLight ? '#475569' : '#1e293b';
         for (const wl of walls) {
           ctx.fillRect(wl.x, wl.y, wl.w, wl.h);
         }
 
-        // Guard Vision Cones
         for (const g of st.guards) {
-          ctx.fillStyle = 'rgba(244, 63, 94, 0.22)';
+          ctx.fillStyle = frozenRef.current ? 'rgba(56, 189, 248, 0.22)' : 'rgba(244, 63, 94, 0.22)';
           ctx.beginPath();
           ctx.moveTo(g.x, g.y);
-          ctx.arc(g.x, g.y, 108, g.angle - 0.44, g.angle + 0.44);
+          ctx.arc(g.x, g.y, coneDist, g.angle - 0.44, g.angle + 0.44);
           ctx.closePath();
           ctx.fill();
 
-          ctx.fillStyle = '#f43f5e';
+          ctx.fillStyle = frozenRef.current ? '#38bdf8' : '#f43f5e';
           ctx.beginPath();
           ctx.arc(g.x, g.y, 10, 0, Math.PI * 2);
           ctx.fill();
         }
 
-        // Data Cores
+        if (radarRef.current) {
+          const target = st.cores.find((c) => !c.taken) ?? st.exit;
+          ctx.save();
+          ctx.strokeStyle = '#34d399';
+          ctx.setLineDash([6, 6]);
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(st.px, st.py);
+          ctx.lineTo(target.x, target.y);
+          ctx.stroke();
+          ctx.restore();
+        }
+
         for (const c of st.cores) {
           if (c.taken) continue;
           ctx.fillStyle = '#fbbf24';
@@ -221,14 +320,12 @@ export const ShadowStealth: React.FC<ShadowStealthProps> = ({
           ctx.fill();
         }
 
-        // Exit Portal
         ctx.strokeStyle = takenCount === st.cores.length ? '#10b981' : '#64748b';
         ctx.lineWidth = 3;
         ctx.beginPath();
         ctx.arc(st.exit.x, st.exit.y, st.exit.r, 0, Math.PI * 2);
         ctx.stroke();
 
-        // Player Operative
         ctx.fillStyle = '#22d3ee';
         ctx.beginPath();
         ctx.arc(st.px, st.py, 11, 0, Math.PI * 2);
@@ -236,9 +333,7 @@ export const ShadowStealth: React.FC<ShadowStealthProps> = ({
       }
 
       if (detected || extracted) {
-        const finalScore = extracted
-          ? Math.max(400, 1200 - Math.round(st.elapsed * 20))
-          : takenCount * 150;
+        const finalScore = extracted ? stageReward : 0;
         setScore(finalScore);
         setWon(extracted);
         if (extracted) sfx.playSuccess();
@@ -256,7 +351,7 @@ export const ShadowStealth: React.FC<ShadowStealthProps> = ({
 
     rafId = window.requestAnimationFrame(loop);
     return () => window.cancelAnimationFrame(rafId);
-  }, [phase, isLight, onRecordScore]);
+  }, [phase, isLight, onRecordScore, coneDist, diffCfg.speedMultiplier, stageParams.speedScale, stageReward]);
 
   const bindTouchKey = (key: string) => ({
     onPointerDown: () => keysRef.current.add(key),
@@ -267,6 +362,8 @@ export const ShadowStealth: React.FC<ShadowStealthProps> = ({
   const cardBg = isLight
     ? 'bg-white border-slate-200 text-slate-900'
     : 'bg-slate-950/90 border-violet-500/30 text-slate-100';
+
+  const totalCores = initialLayout.cores.length;
 
   return (
     <div className="max-w-4xl mx-auto px-4 py-8">
@@ -282,15 +379,15 @@ export const ShadowStealth: React.FC<ShadowStealthProps> = ({
               </h2>
               <p className={`text-xs ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
                 {isAr
-                  ? 'تجنب أضواء الحراس الحمراء، اجمع 3 نوى ذهبية ثم توجه لبوابة الخروج'
-                  : 'Evade red guard vision cones, grab all 3 gold cores, and reach the green exit'}
+                  ? `المرحلة ${currentLevel}/${MAX_GAME_LEVEL} · الحراس: ${initialLayout.guards.length} · مكافأة الفوز: +${stageReward} نقطة`
+                  : `Stage ${currentLevel}/${MAX_GAME_LEVEL} · Guards: ${initialLayout.guards.length} · Win Reward: +${stageReward} pts`}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2.5" dir="ltr">
             <div className={`px-3 py-1.5 rounded-xl border text-xs font-bold tabular-nums ${isLight ? 'bg-slate-100 border-slate-200' : 'bg-slate-900 border-slate-800'}`}>
-              CORES: <span className="text-amber-400">{coresCollected}/3</span>
+              CORES: <span className="text-amber-400">{coresCollected}/{totalCores}</span>
             </div>
             <div className={`px-3 py-1.5 rounded-xl border text-xs font-bold tabular-nums ${isLight ? 'bg-slate-100 border-slate-200' : 'bg-slate-900 border-slate-800'}`}>
               BEST: <span className="text-violet-400">{Math.max(bestScore, score)}</span>
@@ -305,12 +402,12 @@ export const ShadowStealth: React.FC<ShadowStealthProps> = ({
             <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-950/85 text-white p-6 text-center">
               <Eye className="w-12 h-12 text-violet-400 mb-3" />
               <h3 className="text-xl font-black mb-2">
-                {isAr ? 'مهمة التسلل الليلية' : 'Infiltrate the Security Grid'}
+                {isAr ? `المرحلة ${currentLevel}: مهمة التسلل` : `Stage ${currentLevel}: Security Grid`}
               </h3>
               <p className="text-xs text-slate-300 max-w-md mb-5">
                 {isAr
-                  ? 'تحرك بـ WASD أو الأسهم أو أزرار اللمس. تجنب مخاريط المراقبة الحمراء.'
-                  : 'Move with WASD, Arrow Keys, or the D-pad below. Stay out of red vision cones.'}
+                  ? `اجمع ${totalCores} نوى ذهبية وتجنب ${initialLayout.guards.length} حراس مقابل +${stageReward} نقطة.`
+                  : `Collect ${totalCores} gold core(s) while evading ${initialLayout.guards.length} guards to win +${stageReward} pts.`}
               </p>
               <button
                 type="button"
@@ -319,7 +416,7 @@ export const ShadowStealth: React.FC<ShadowStealthProps> = ({
                 className="px-7 py-3 rounded-2xl bg-gradient-to-r from-violet-500 to-cyan-500 text-white font-black text-sm inline-flex items-center gap-2 transition"
               >
                 <Play className="w-4 h-4 fill-white" />
-                <span>{isAr ? 'ابدأ المهمة' : 'Start Stealth Mission'}</span>
+                <span>{isAr ? `ابدأ المرحلة ${currentLevel}` : `Start Stage ${currentLevel}`}</span>
               </button>
             </div>
           )}
@@ -330,22 +427,35 @@ export const ShadowStealth: React.FC<ShadowStealthProps> = ({
               <h3 className="text-2xl font-black mb-1">
                 {won
                   ? isAr
-                    ? 'تم التسلل بنجاح!'
-                    : 'Extraction Complete!'
+                    ? `اكتملت المرحلة ${currentLevel}! (+${stageReward} نقطة)`
+                    : `Stage ${currentLevel} Cleared! (+${stageReward} pts)`
                   : isAr
                   ? 'تم رصدك!'
                   : 'Spotted by Security!'}
               </h3>
               <p className="text-sm text-slate-300 mb-4">{score} pts</p>
-              <button
-                type="button"
-                data-start="true"
-                onClick={startGame}
-                className="px-6 py-3 rounded-2xl bg-violet-500 hover:bg-violet-400 text-white font-black text-sm inline-flex items-center gap-2 transition"
-              >
-                <RotateCcw className="w-4 h-4" />
-                <span>{isAr ? 'أعد المحاولة' : 'Play Again'}</span>
-              </button>
+              <div className="flex flex-wrap items-center justify-center gap-3">
+                {won && currentLevel < MAX_GAME_LEVEL && onSelectStage && (
+                  <button
+                    type="button"
+                    data-testid="next-stage-btn"
+                    onClick={() => onSelectStage(currentLevel + 1)}
+                    className="px-6 py-3 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-sm inline-flex items-center gap-2 transition"
+                  >
+                    <span>{isAr ? `المرحلة ${currentLevel + 1}` : `Next Stage (${currentLevel + 1})`}</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-start="true"
+                  onClick={startGame}
+                  className="px-6 py-3 rounded-2xl bg-violet-500 hover:bg-violet-400 text-white font-black text-sm inline-flex items-center gap-2 transition"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                  <span>{isAr ? 'أعد المحاولة' : 'Replay Stage'}</span>
+                </button>
+              </div>
             </div>
           )}
         </div>
@@ -389,3 +499,4 @@ export const ShadowStealth: React.FC<ShadowStealthProps> = ({
     </div>
   );
 };
+

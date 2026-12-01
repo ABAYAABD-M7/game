@@ -1,12 +1,16 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Language, translations } from '../locales/translations';
 import { sfx } from '../utils/audio';
 import { updateMissionProgress } from '../utils/missions';
 import { AchievementCounters } from '../utils/achievements';
-import { recordLeaderboardScore } from '../utils/leaderboard';
-import { Trophy, Users, Award, CheckCircle2, XCircle, Sparkles, ArrowRight, Mic, Zap, Flame, RotateCcw } from 'lucide-react';
+import { DIFFICULTY_CONFIGS, GamePowerUpProps } from '../utils/storeAndDifficulty';
+import {
+  MAX_GAME_LEVEL,
+  calculateStageRewardPoints,
+} from '../utils/stageProgression';
+import { Trophy, Users, Sparkles, ArrowRight, Mic, Zap, RotateCcw, Clock } from 'lucide-react';
 
-interface JeopardyTriviaProps {
+interface JeopardyTriviaProps extends GamePowerUpProps {
   lang: Language;
   theme?: string;
   currentUser?: string | null;
@@ -21,6 +25,7 @@ interface JeopardyTriviaProps {
   }) => void;
   onShake?: () => void;
   onTriviaGameEnd?: (winnerName: string, winningScore: number) => void;
+  onRecordScore?: (score: number, won: boolean) => void;
   onAchievementProgress?: (delta: Partial<AchievementCounters>) => void;
 }
 
@@ -106,10 +111,28 @@ export const JeopardyTrivia: React.FC<JeopardyTriviaProps> = ({
   onToast,
   onShake,
   onTriviaGameEnd,
+  onRecordScore,
   onAchievementProgress,
+  difficulty = 'medium',
+  scoreMultiplier = 1,
+  isTimeFrozen = false,
+  hintTick = 0,
+  skipTick = 0,
+  extraTimeTick = 0,
+  currentLevel = 1,
+  onSelectStage,
 }) => {
   const t = translations[lang];
+  const isAr = lang === 'ar';
+  const diffCfg = DIFFICULTY_CONFIGS[difficulty];
+  const stageReward = calculateStageRewardPoints(currentLevel, scoreMultiplier);
+  const stageGoalPoints = 200 + (currentLevel - 1) * 28;
+  const roundQuestionSeconds = Math.max(
+    8,
+    Math.round((24 - (currentLevel - 1) * 0.3) * diffCfg.timeMultiplier)
+  );
   const storageKey = `ilyas_seen_questions_${currentUser || 'guest'}`;
+  const reportedRef = useRef(false);
 
   const [seenQuestionIds, setSeenQuestionIds] = useState<string[]>(() => {
     const saved = localStorage.getItem(storageKey);
@@ -134,6 +157,8 @@ export const JeopardyTrivia: React.FC<JeopardyTriviaProps> = ({
   const [isAnswerChecked, setIsAnswerChecked] = useState(false);
   const [isCorrectAnswer, setIsCorrectAnswer] = useState(false);
   const [winner, setWinner] = useState<string | null>(null);
+  const [eliminatedOptions, setEliminatedOptions] = useState<string[]>([]);
+  const [questionTimer, setQuestionTimer] = useState<number>(roundQuestionSeconds);
 
   // Interactive features
   const [reactions, setReactions] = useState<{ id: number; emoji: string; team: string }[]>([]);
@@ -156,6 +181,76 @@ export const JeopardyTrivia: React.FC<JeopardyTriviaProps> = ({
     localStorage.setItem(storageKey, JSON.stringify(seenQuestionIds));
   }, [seenQuestionIds, storageKey]);
 
+  // Reset stage state on stage switch
+  useEffect(() => {
+    reportedRef.current = false;
+    setHasStarted(false);
+    setScores({ team1: 0, team2: 0 });
+    setQuestions(fullQuestionDatabase.map((q) => ({ ...q, answered: false })));
+    setWinner(null);
+    setSelectedQuestion(null);
+    setSelectedOption(null);
+    setIsAnswerChecked(false);
+    setQuestionTimer(roundQuestionSeconds);
+  }, [currentLevel, roundQuestionSeconds]);
+
+  // Question countdown timer (respects freeze & difficulty)
+  useEffect(() => {
+    if (!selectedQuestion || buzzerActive || isAnswerChecked || isTimeFrozen) return;
+    const id = window.setInterval(() => {
+      setQuestionTimer((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [selectedQuestion, buzzerActive, isAnswerChecked, isTimeFrozen]);
+
+  // Extra time (+15s)
+  useEffect(() => {
+    if (extraTimeTick > 0 && selectedQuestion && !isAnswerChecked) {
+      setQuestionTimer((prev) => prev + 15);
+    }
+  }, [extraTimeTick, selectedQuestion, isAnswerChecked]);
+
+  // Smart Hint: Eliminate 2 incorrect options
+  useEffect(() => {
+    if (hintTick > 0 && selectedQuestion && !isAnswerChecked) {
+      if (buzzerActive && !buzzerWinner) {
+        setBuzzerWinner(activeTeam);
+        setBuzzerActive(false);
+      }
+      const correctAns = lang === 'ar' ? selectedQuestion.answerAr : selectedQuestion.answerEn;
+      const opts = lang === 'ar' ? selectedQuestion.optionsAr : selectedQuestion.optionsEn;
+      const wrongOpts = opts.filter((o) => o !== correctAns && !eliminatedOptions.includes(o));
+      setEliminatedOptions((prev) => [...prev, ...wrongOpts.slice(0, 2)]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hintTick]);
+
+  // Skip question: award points toward stage goal and mark complete
+  useEffect(() => {
+    if (skipTick > 0 && selectedQuestion) {
+      const targetTeam = buzzerWinner || activeTeam;
+      const earned = Math.round(selectedQuestion.points * 0.75 * diffCfg.scoreMultiplier * scoreMultiplier);
+      const nextTeamScore = scores[targetTeam] + earned;
+      setScores((prev) => ({ ...prev, [targetTeam]: prev[targetTeam] + earned }));
+      setQuestions((prev) => prev.map((q) => (q.id === selectedQuestion.id ? { ...q, answered: true } : q)));
+      setSelectedQuestion(null);
+      setSelectedOption(null);
+      setEliminatedOptions([]);
+      setIsAnswerChecked(false);
+      setBuzzerActive(false);
+      setBuzzerWinner(null);
+      if (targetTeam === 'team1' && nextTeamScore >= stageGoalPoints) {
+        setWinner(team1Name);
+        if (!reportedRef.current) {
+          reportedRef.current = true;
+          if (onRecordScore) onRecordScore(stageReward, true);
+          else if (onTriviaGameEnd) onTriviaGameEnd(team1Name, stageReward);
+        }
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [skipTick]);
+
   // Compute visual team progress bar & real-time lead
   const totalScoreSum = scores.team1 + scores.team2;
   const team1Pct = totalScoreSum === 0 ? 50 : Math.max(8, Math.min(92, Math.round((scores.team1 / totalScoreSum) * 100)));
@@ -172,8 +267,16 @@ export const JeopardyTrivia: React.FC<JeopardyTriviaProps> = ({
     );
 
     if (available.length === 0) {
-      alert(lang === 'ar' ? 'تم استنفاد الأسئلة غير المقروءة في هذا التصنيف. يتم إعادة تعيين الأسئلة المرعية.' : 'Unseen pool exhausted for this category. Resetting seen question cache.');
       setSeenQuestionIds([]);
+      if (onToast) {
+        onToast({
+          type: 'info',
+          titleEn: 'Question Pool Refreshed',
+          titleAr: 'تم تحديث بنك الأسئلة',
+          descEn: 'All questions unlocked again for a fresh match.',
+          descAr: 'تمت إعادة فتح جميع الأسئلة لجولة جديدة.',
+        });
+      }
       return;
     }
 
@@ -181,6 +284,8 @@ export const JeopardyTrivia: React.FC<JeopardyTriviaProps> = ({
     if (q) {
       setSelectedQuestion(q);
       setSelectedOption(null);
+      setEliminatedOptions([]);
+      setQuestionTimer(roundQuestionSeconds);
       setIsAnswerChecked(false);
       setIsCorrectAnswer(false);
       setBuzzerActive(true);
@@ -210,7 +315,8 @@ export const JeopardyTrivia: React.FC<JeopardyTriviaProps> = ({
     if (isCorrect) {
       sfx.playSuccess();
       triggerShakeEffect();
-      const points = selectedQuestion.points;
+      const timeBonus = questionTimer > 0 ? Math.round(questionTimer * 2) : 0;
+      const points = Math.round((selectedQuestion.points + timeBonus) * diffCfg.scoreMultiplier * scoreMultiplier);
       setScores(prev => ({
         ...prev,
         [activeTeam]: prev[activeTeam] + points
@@ -301,7 +407,7 @@ export const JeopardyTrivia: React.FC<JeopardyTriviaProps> = ({
   const handleCloseQuestion = () => {
     sfx.playClick();
     if (selectedQuestion) {
-      setQuestions(prev => prev.map(q => q.id === selectedQuestion.id ? { ...q, answered: true } : q));
+      setQuestions((prev) => prev.map((q) => (q.id === selectedQuestion.id ? { ...q, answered: true } : q)));
     }
     setSelectedQuestion(null);
     setSelectedOption(null);
@@ -309,29 +415,27 @@ export const JeopardyTrivia: React.FC<JeopardyTriviaProps> = ({
     setBuzzerActive(false);
     setBuzzerWinner(null);
 
-    setActiveTeam(prev => prev === 'team1' ? 'team2' : 'team1');
+    if (scores.team1 >= stageGoalPoints) {
+      setWinner(team1Name);
+      if (!reportedRef.current) {
+        reportedRef.current = true;
+        if (onRecordScore) onRecordScore(stageReward, true);
+        else if (onTriviaGameEnd) onTriviaGameEnd(team1Name, stageReward);
+      }
+      return;
+    }
+
+    setActiveTeam((prev) => (prev === 'team1' ? 'team2' : 'team1'));
 
     setTimeout(() => {
-      if (questions.every(q => q.answered || q.id === selectedQuestion?.id)) {
+      if (questions.every((q) => q.answered || q.id === selectedQuestion?.id)) {
         const finalWinner = scores.team1 > scores.team2 ? team1Name : scores.team2 > scores.team1 ? team2Name : 'Draw / تعادل';
+        const wonStage = scores.team1 >= stageGoalPoints;
         setWinner(finalWinner);
-        const topScore = Math.max(scores.team1, scores.team2);
-
-        // Persistently update global leaderboard
-        recordLeaderboardScore(currentUser || finalWinner, topScore, true);
-
-        if (onTriviaGameEnd) {
-          onTriviaGameEnd(finalWinner, topScore);
-        }
-
-        if (onToast) {
-          onToast({
-            type: 'win',
-            titleEn: `🏆 Jeopardy Champion: ${finalWinner}!`,
-            titleAr: `🏆 بطل جيوباردي: ${finalWinner}!`,
-            descEn: `Scored ${topScore} pts and updated global leaderboard!`,
-            descAr: `أحرز ${topScore} نقطة وتم تحديث لوحة الشرف العالمية!`,
-          });
+        if (!reportedRef.current) {
+          reportedRef.current = true;
+          if (onRecordScore) onRecordScore(wonStage ? stageReward : 0, wonStage);
+          else if (onTriviaGameEnd && wonStage) onTriviaGameEnd(finalWinner, stageReward);
         }
       }
     }, 100);
@@ -341,7 +445,15 @@ export const JeopardyTrivia: React.FC<JeopardyTriviaProps> = ({
     sfx.playClick();
     setSeenQuestionIds([]);
     localStorage.removeItem(storageKey);
-    alert(lang === 'ar' ? 'تمت إعادة تعيين سجل الأسئلة المرعية بنجاح!' : 'Seen question cache successfully reset!');
+    if (onToast) {
+      onToast({
+        type: 'info',
+        titleEn: 'Question Cache Reset',
+        titleAr: 'تمت إعادة ضبط سجل الأسئلة',
+        descEn: 'All trivia questions are available again.',
+        descAr: 'جميع الأسئلة متاحة من جديد.',
+      });
+    }
   };
 
   const triggerReaction = (emoji: string) => {
@@ -413,9 +525,10 @@ export const JeopardyTrivia: React.FC<JeopardyTriviaProps> = ({
 
   const resetGame = () => {
     sfx.playClick();
+    reportedRef.current = false;
     setHasStarted(false);
     setScores({ team1: 0, team2: 0 });
-    setQuestions(fullQuestionDatabase.map(q => ({ ...q, answered: false })));
+    setQuestions(fullQuestionDatabase.map((q) => ({ ...q, answered: false })));
     setWinner(null);
   };
 
@@ -429,6 +542,11 @@ export const JeopardyTrivia: React.FC<JeopardyTriviaProps> = ({
             <Trophy className="w-8 h-8 text-amber-500" />
           </div>
           <h2 className="text-2xl sm:text-3xl font-extrabold text-amber-500 mb-2">{t.games.trivia.title}</h2>
+          <p className={`text-xs font-bold mb-2 ${theme === 'light' ? 'text-slate-600' : 'text-amber-300'}`}>
+            {isAr
+              ? `المرحلة ${currentLevel}/${MAX_GAME_LEVEL} · الهدف: ${stageGoalPoints} نقطة · مكافأة الفوز: +${stageReward} نقطة`
+              : `Stage ${currentLevel}/${MAX_GAME_LEVEL} · Stage Goal: ${stageGoalPoints} pts · Win Reward: +${stageReward} pts`}
+          </p>
           <p className={`text-sm mb-4 ${theme === 'light' ? 'text-slate-500' : 'text-slate-400'}`}>
             {lang === 'ar' ? '⚡ نظام إسبقهم (Isbiqhum) السريع مع شريط تقدم حي وسرقة النقاط!' : '⚡ Fast-paced "Isbiqhum" Buzzer race with live lead progress bar & point steals!'}
           </p>
@@ -449,7 +567,7 @@ export const JeopardyTrivia: React.FC<JeopardyTriviaProps> = ({
               <input
                 type="text"
                 value={team1Name}
-                onChange={e => setTeam1Name(e.target.value)}
+                onChange={(e) => setTeam1Name(e.target.value)}
                 className={`w-full ${theme === 'light' ? 'bg-slate-50 border-slate-300 text-slate-900' : 'bg-slate-950 border-slate-800 text-white'} border rounded-2xl px-4 py-3 text-sm font-semibold focus:outline-none focus:border-amber-500`}
               />
             </div>
@@ -458,17 +576,18 @@ export const JeopardyTrivia: React.FC<JeopardyTriviaProps> = ({
               <input
                 type="text"
                 value={team2Name}
-                onChange={e => setTeam2Name(e.target.value)}
+                onChange={(e) => setTeam2Name(e.target.value)}
                 className={`w-full ${theme === 'light' ? 'bg-slate-50 border-slate-300 text-slate-900' : 'bg-slate-950 border-slate-800 text-white'} border rounded-2xl px-4 py-3 text-sm font-semibold focus:outline-none focus:border-amber-500`}
               />
             </div>
           </div>
 
           <button
-            onClick={() => { sfx.playClick(); setHasStarted(true); }}
+            data-start="true"
+            onClick={() => { sfx.playClick(); reportedRef.current = false; setHasStarted(true); }}
             className="w-full py-4 rounded-2xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 font-extrabold text-base shadow-xl shadow-amber-500/20 transition flex items-center justify-center gap-2"
           >
-            <span>{t.trivia.startBattle}</span>
+            <span>{isAr ? `ابدأ المرحلة ${currentLevel}` : `Start Stage ${currentLevel}`}</span>
             <ArrowRight className="w-5 h-5" />
           </button>
         </div>
@@ -477,22 +596,42 @@ export const JeopardyTrivia: React.FC<JeopardyTriviaProps> = ({
   }
 
   if (winner) {
+    const stageCleared = scores.team1 >= stageGoalPoints;
     return (
       <div className="max-w-xl mx-auto px-4 py-12 text-center">
         <div className={`${cardBg} border rounded-3xl p-8 shadow-2xl backdrop-blur-xl`}>
           <div className="w-20 h-20 rounded-3xl bg-amber-500/20 border border-amber-500/40 flex items-center justify-center mx-auto mb-6 animate-bounce">
             <Trophy className="w-10 h-10 text-amber-500" />
           </div>
-          <h2 className="text-3xl font-black text-amber-500 mb-3">{t.trivia.winnerAnnouncement}</h2>
+          <h2 className="text-3xl font-black text-amber-500 mb-3">
+            {stageCleared
+              ? isAr
+                ? `اجتزت المرحلة ${currentLevel}! (+${stageReward} نقطة)`
+                : `Stage ${currentLevel} Cleared! (+${stageReward} pts)`
+              : t.trivia.winnerAnnouncement}
+          </h2>
           <div className={`text-2xl font-extrabold ${theme === 'light' ? 'bg-slate-100 text-slate-900 border-slate-300' : 'bg-slate-950 text-white border-slate-800'} mb-6 p-4 rounded-2xl border`}>
             🏆 {winner}
           </div>
-          <button
-            onClick={resetGame}
-            className="px-6 py-3.5 bg-gradient-to-r from-amber-500 to-orange-500 text-slate-950 font-extrabold rounded-2xl shadow-lg transition"
-          >
-            {t.trivia.playAgain}
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            {stageCleared && currentLevel < MAX_GAME_LEVEL && onSelectStage && (
+              <button
+                type="button"
+                data-testid="next-stage-btn"
+                onClick={() => onSelectStage(currentLevel + 1)}
+                className="px-6 py-3.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black rounded-2xl shadow-lg inline-flex items-center gap-2 transition"
+              >
+                <span>{isAr ? `المرحلة ${currentLevel + 1}` : `Next Stage (${currentLevel + 1})`}</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            )}
+            <button
+              onClick={resetGame}
+              className="px-6 py-3.5 bg-gradient-to-r from-amber-500 to-orange-500 text-slate-950 font-extrabold rounded-2xl shadow-lg transition"
+            >
+              {t.trivia.playAgain}
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -686,10 +825,12 @@ export const JeopardyTrivia: React.FC<JeopardyTriviaProps> = ({
               <div>
                 <div className="flex items-center justify-between mb-4">
                   <span className="bg-amber-500/20 border border-amber-500/30 text-amber-500 px-3 py-1 rounded-xl text-xs font-extrabold uppercase">
-                    {selectedQuestion.points} {t.trivia.points}
+                    {selectedQuestion.points} {t.trivia.points} · {lang === 'ar' ? diffCfg.labelAr : diffCfg.labelEn}
                   </span>
-                  <span className={`text-xs font-extrabold text-amber-400`}>
-                    🔔 {buzzerWinner === 'team1' ? team1Name : team2Name}
+                  <span className={`text-xs font-extrabold flex items-center gap-1.5 ${isTimeFrozen ? 'text-sky-400' : questionTimer <= 5 ? 'text-rose-400' : 'text-amber-400'}`}>
+                    <Clock className="w-3.5 h-3.5" />
+                    <span dir="ltr">{isTimeFrozen ? '❄️ ' : ''}{questionTimer}s</span>
+                    <span>· 🔔 {buzzerWinner === 'team1' ? team1Name : team2Name}</span>
                   </span>
                 </div>
 
@@ -700,11 +841,14 @@ export const JeopardyTrivia: React.FC<JeopardyTriviaProps> = ({
                 <div className="space-y-3 mb-6">
                   {(lang === 'ar' ? selectedQuestion.optionsAr : selectedQuestion.optionsEn).map((opt, idx) => {
                     const isSelected = selectedOption === opt;
+                    const isEliminated = eliminatedOptions.includes(opt);
                     const correctAns = lang === 'ar' ? selectedQuestion.answerAr : selectedQuestion.answerEn;
                     const isCorrectOpt = opt === correctAns;
 
                     let btnStyle = theme === 'light' ? 'bg-slate-50 border-slate-300 text-slate-800' : 'bg-slate-950 border-slate-800 text-slate-200';
-                    if (isAnswerChecked) {
+                    if (isEliminated && !isAnswerChecked) {
+                      btnStyle = 'opacity-30 line-through bg-slate-900/40 border-slate-800 text-slate-500 cursor-not-allowed';
+                    } else if (isAnswerChecked) {
                       if (isCorrectOpt) btnStyle = 'bg-emerald-500/20 border-emerald-500/50 text-emerald-400';
                       else if (isSelected && !isCorrectOpt) btnStyle = 'bg-rose-500/20 border-rose-500/50 text-rose-400';
                     } else if (isSelected) {
@@ -714,7 +858,7 @@ export const JeopardyTrivia: React.FC<JeopardyTriviaProps> = ({
                     return (
                       <button
                         key={idx}
-                        disabled={isAnswerChecked}
+                        disabled={isAnswerChecked || isEliminated}
                         onClick={() => { sfx.playClick(); setSelectedOption(opt); }}
                         className={`w-full p-4 rounded-2xl border text-start font-semibold text-sm transition ${btnStyle}`}
                       >

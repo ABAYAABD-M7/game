@@ -1,11 +1,16 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Language, translations } from '../locales/translations';
 import { sfx } from '../utils/audio';
 import { updateMissionProgress } from '../utils/missions';
 import { AchievementCounters } from '../utils/achievements';
-import { RefreshCw, CheckCircle2, AlertCircle, Lightbulb, Puzzle, Award } from 'lucide-react';
+import { DIFFICULTY_CONFIGS, GamePowerUpProps } from '../utils/storeAndDifficulty';
+import {
+  MAX_GAME_LEVEL,
+  calculateStageRewardPoints,
+} from '../utils/stageProgression';
+import { RefreshCw, CheckCircle2, AlertCircle, Lightbulb, Puzzle, Award, ArrowRight } from 'lucide-react';
 
-interface BrainPuzzlesProps {
+interface BrainPuzzlesProps extends GamePowerUpProps {
   lang: Language;
   theme?: string;
   currentUser?: string | null;
@@ -35,6 +40,16 @@ const wordList: WordItem[] = [
   { en: "WISDOM", ar: "حكمة", hintEn: "Quality of having experience and good judgment", hintAr: "التعقل وحسن التقدير والخبرة" },
   { en: "GARDEN", ar: "حديقة", hintEn: "A space of flowers and greenery", hintAr: "مساحة من الزهور والخضرة" },
   { en: "LANTERN", ar: "فانوس", hintEn: "Traditional illuminating light fixture", hintAr: "مصباح تقليدي مضيء" },
+  { en: "COMPASS", ar: "بوصلة", hintEn: "Navigation tool pointing north", hintAr: "أداة ملاحية تحدد الشمال" },
+  { en: "HORIZON", ar: "أفق", hintEn: "Where earth meets the sky", hintAr: "خط التقاء السماء بالأرض" },
+  { en: "GALAXY", ar: "مجرة", hintEn: "Massive system of stars and nebulae", hintAr: "تجمع ضخم من النجوم والسدم" },
+  { en: "CRYSTAL", ar: "بلورة", hintEn: "Clear geometric mineral structure", hintAr: "معدن شفاف منتظم الشكل" },
+  { en: "TREASURE", ar: "كنز", hintEn: "Hidden collection of jewels and gold", hintAr: "مجموعة ثمينة مخبأة" },
+  { en: "MYSTERY", ar: "لغز", hintEn: "Something intriguing waiting to be solved", hintAr: "أمر غامض ينتظر الحل" },
+  { en: "FOUNTAIN", ar: "نافورة", hintEn: "Decorative water jet in a courtyard", hintAr: "تدفق مائي جميل وسط الساحة" },
+  { en: "PHOENIX", ar: "عنقاء", hintEn: "Mythical bird reborn from ashes", hintAr: "طائر أسطوري يتجدد من الرماد" },
+  { en: "ISLAND", ar: "جزيرة", hintEn: "Land surrounded completely by water", hintAr: "أرض تحيط بها المياه من كل جانب" },
+  { en: "CASTLE", ar: "قلعة", hintEn: "Fortified stone stronghold", hintAr: "حصن حجري منيع" },
 ];
 
 export const BrainPuzzles: React.FC<BrainPuzzlesProps> = ({
@@ -45,11 +60,24 @@ export const BrainPuzzles: React.FC<BrainPuzzlesProps> = ({
   onShake,
   onAchievementProgress,
   onRecordScore,
+  difficulty = 'medium',
+  scoreMultiplier = 1,
+  hintTick = 0,
+  skipTick = 0,
+  currentLevel = 1,
+  onSelectStage,
 }) => {
   const t = translations[lang];
+  const isAr = lang === 'ar';
+  const diffCfg = DIFFICULTY_CONFIGS[difficulty];
+  const stageReward = calculateStageRewardPoints(currentLevel, scoreMultiplier);
+  const wordsGoal = 1 + Math.floor((currentLevel - 1) / 16);
+
   const [puzzleType, setPuzzleType] = useState<'word' | 'sliding'>('word');
-  
-  const [currentWordIdx, setCurrentWordIdx] = useState(0);
+  const [currentWordIdx, setCurrentWordIdx] = useState((currentLevel - 1) % wordList.length);
+  const [wordsSolvedInStage, setWordsSolvedInStage] = useState(0);
+  const [stageCleared, setStageCleared] = useState(false);
+
   const [scrambled, setScrambled] = useState<string[]>([]);
   const [userAnswer, setUserAnswer] = useState<string[]>([]);
   const [isCorrect, setIsCorrect] = useState<boolean | null>(null);
@@ -60,6 +88,8 @@ export const BrainPuzzles: React.FC<BrainPuzzlesProps> = ({
   const [slidingTiles, setSlidingTiles] = useState<(number | null)[]>([1, 2, 3, 4, 5, 6, 7, null, 8]);
   const [slidingMoves, setSlidingMoves] = useState(0);
   const [isSlidingSolved, setIsSlidingSolved] = useState(false);
+
+  const reportedRef = useRef(false);
 
   const triggerShakeEffect = () => {
     setIsShaking(true);
@@ -83,16 +113,85 @@ export const BrainPuzzles: React.FC<BrainPuzzlesProps> = ({
   };
 
   useEffect(() => {
+    reportedRef.current = false;
+    setWordsSolvedInStage(0);
+    setStageCleared(false);
+    setScore(0);
+    const startIdx = (currentLevel - 1) % wordList.length;
+    setCurrentWordIdx(startIdx);
+    loadWord(startIdx);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentLevel]);
+
+  useEffect(() => {
     if (puzzleType === 'word') {
       loadWord(currentWordIdx);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentWordIdx, lang, puzzleType]);
+
+  const completeStageWin = () => {
+    setStageCleared(true);
+    setScore(stageReward);
+    if (onRecordScore && !reportedRef.current) {
+      reportedRef.current = true;
+      onRecordScore(stageReward, true);
+    }
+  };
+
+  // Store Smart Hint: reveal clue & place 1 correct letter automatically
+  useEffect(() => {
+    if (hintTick <= 0) return;
+    if (puzzleType === 'word') {
+      setShowHint(true);
+      const item = wordList[currentWordIdx % wordList.length];
+      const targetWord = lang === 'ar' ? item.ar : item.en;
+      const targetIdx = userAnswer.findIndex((ch, i) => ch !== targetWord[i]);
+      if (targetIdx !== -1) {
+        const neededChar = targetWord[targetIdx];
+        const nextAnswer = [...userAnswer];
+        const nextScrambled = [...scrambled];
+        const scrIdx = nextScrambled.indexOf(neededChar);
+        if (scrIdx !== -1) {
+          nextScrambled[scrIdx] = '';
+        }
+        nextAnswer[targetIdx] = neededChar;
+        setUserAnswer(nextAnswer);
+        setScrambled(nextScrambled);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hintTick]);
+
+  // Store Skip: advance word or solve sliding puzzle stage
+  useEffect(() => {
+    if (skipTick <= 0) return;
+    if (puzzleType === 'word') {
+      const nextSolved = wordsSolvedInStage + 1;
+      setWordsSolvedInStage(nextSolved);
+      if (nextSolved >= wordsGoal) {
+        sfx.playSuccess();
+        completeStageWin();
+      } else {
+        setCurrentWordIdx((i) => i + 1);
+      }
+    } else {
+      setSlidingTiles([1, 2, 3, 4, 5, 6, 7, 8, null]);
+      setIsSlidingSolved(true);
+      completeStageWin();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [skipTick]);
 
   const shuffleSliding = () => {
     sfx.playClick();
     const solved = [1, 2, 3, 4, 5, 6, 7, 8, null];
-    let current = [...solved];
-    for (let i = 0; i < 100; i++) {
+    const current = [...solved];
+    const baseSteps = 16 + (currentLevel - 1) * 3;
+    const shuffleSteps = Math.round(
+      baseSteps * (difficulty === 'easy' ? 0.7 : difficulty === 'challenging' ? 1.25 : 1)
+    );
+    for (let i = 0; i < shuffleSteps; i++) {
       const emptyIdx = current.indexOf(null);
       const validMoves: number[] = [];
       const row = Math.floor(emptyIdx / 3);
@@ -125,29 +224,17 @@ export const BrainPuzzles: React.FC<BrainPuzzlesProps> = ({
       newTiles[emptyIdx] = newTiles[idx];
       newTiles[idx] = null;
       setSlidingTiles(newTiles);
-      setSlidingMoves(m => m + 1);
+      setSlidingMoves((m) => m + 1);
 
       const winningState = [1, 2, 3, 4, 5, 6, 7, 8, null];
       if (newTiles.every((val, i) => val === winningState[i])) {
         sfx.playSuccess();
         triggerShakeEffect();
         setIsSlidingSolved(true);
-
-        if (onToast) {
-          onToast({
-            type: 'win',
-            titleEn: 'Sliding Puzzle Solved!',
-            titleAr: 'تم حل لغز الأرقام المنزلقة!',
-            descEn: `Solved in ${slidingMoves + 1} moves! Outstanding!`,
-            descAr: `أُنجز الحل في ${slidingMoves + 1} حركة! عبقرية استثنائية!`,
-          });
-        }
+        completeStageWin();
 
         if (onAchievementProgress) {
           onAchievementProgress({ puzzlesSolved: 1 });
-        }
-        if (onRecordScore) {
-          onRecordScore(Math.max(150, 500 - (slidingMoves + 1) * 10), true);
         }
 
         const { newlyCompletedMission } = updateMissionProgress(currentUser || null, 'solve_puzzle', 1);
@@ -203,20 +290,15 @@ export const BrainPuzzles: React.FC<BrainPuzzlesProps> = ({
       sfx.playSuccess();
       triggerShakeEffect();
       setIsCorrect(true);
-      const nextWordScore = score + 10;
-      setScore(nextWordScore);
-      if (onRecordScore) {
-        onRecordScore(nextWordScore * 15, true);
-      }
+      const nextSolved = wordsSolvedInStage + 1;
+      setWordsSolvedInStage(nextSolved);
 
-      if (onToast) {
-        onToast({
-          type: 'win',
-          titleEn: 'Word Solved Correctly! (+10 pts)',
-          titleAr: 'تم تكوين الكلمة بنجاح! (+10 نقاط)',
-          descEn: `Correct word: ${targetWord}`,
-          descAr: `الكلمة الصحيحة: ${targetWord}`,
-        });
+      if (nextSolved >= wordsGoal) {
+        completeStageWin();
+      } else {
+        setTimeout(() => {
+          setCurrentWordIdx((i) => i + 1);
+        }, 650);
       }
 
       if (onAchievementProgress) {
@@ -250,7 +332,11 @@ export const BrainPuzzles: React.FC<BrainPuzzlesProps> = ({
               <Puzzle className="w-7 h-7 text-cyan-400" />
               <span>{t.games.puzzles.title}</span>
             </h2>
-            <p className={`text-sm mt-1 ${theme === 'light' ? 'text-slate-500' : 'text-slate-400'}`}>{t.games.puzzles.subtitle}</p>
+            <p className={`text-sm mt-1 ${theme === 'light' ? 'text-slate-500' : 'text-slate-400'}`}>
+              {isAr
+                ? `المرحلة ${currentLevel}/${MAX_GAME_LEVEL} · ${diffCfg.labelAr} · الهدف: ${puzzleType === 'word' ? `${wordsGoal} كلمات` : 'حل الشبكة'} · مكافأة: +${stageReward} نقطة`
+                : `Stage ${currentLevel}/${MAX_GAME_LEVEL} · ${diffCfg.labelEn} · Goal: ${puzzleType === 'word' ? `${wordsGoal} word(s)` : 'Solve Grid'} · +${stageReward} pts`}
+            </p>
           </div>
 
           <div className={`flex items-center gap-2 ${theme === 'light' ? 'bg-slate-100 border-slate-300' : 'bg-slate-950 border-slate-800'} p-1.5 rounded-2xl border`}>
@@ -273,12 +359,39 @@ export const BrainPuzzles: React.FC<BrainPuzzlesProps> = ({
           </div>
         </div>
 
+        {stageCleared && (
+          <div className="mb-6 p-4 rounded-2xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-400 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 font-black text-sm">
+              <Award className="w-5 h-5" />
+              <span>
+                {isAr
+                  ? `اجتزت المرحلة ${currentLevel}! (+${stageReward} نقطة)`
+                  : `Stage ${currentLevel} Cleared! (+${stageReward} pts)`}
+              </span>
+            </div>
+            {currentLevel < MAX_GAME_LEVEL && onSelectStage && (
+              <button
+                type="button"
+                data-testid="next-stage-btn"
+                onClick={() => onSelectStage(currentLevel + 1)}
+                className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs inline-flex items-center gap-1.5 transition"
+              >
+                <span>{isAr ? `المرحلة ${currentLevel + 1}` : `Next Stage (${currentLevel + 1})`}</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        )}
+
         {puzzleType === 'word' && (
           <div className="max-w-xl mx-auto text-center">
             <div className={`flex items-center justify-between mb-6 ${theme === 'light' ? 'bg-slate-100 border-slate-300' : 'bg-slate-950 border-slate-800'} p-4 rounded-2xl border`}>
-              <span className={`text-sm font-semibold ${theme === 'light' ? 'text-slate-600' : 'text-slate-400'}`}>{t.puzzles.score}: <strong className="text-amber-500 text-lg">{score}</strong></span>
+              <span className={`text-sm font-semibold ${theme === 'light' ? 'text-slate-600' : 'text-slate-400'}`}>
+                {isAr ? 'التقدم:' : 'Progress:'} <strong className="text-emerald-400 text-lg">{wordsSolvedInStage}/{wordsGoal}</strong>
+                {score > 0 && <span className="ms-3 text-amber-400 font-black">+{score}</span>}
+              </span>
               <button
-                onClick={() => { sfx.playClick(); setCurrentWordIdx(i => i + 1); }}
+                onClick={() => { sfx.playClick(); setCurrentWordIdx((i) => i + 1); }}
                 className={`flex items-center gap-1.5 ${theme === 'light' ? 'bg-slate-200 hover:bg-slate-300 text-slate-700 border-slate-300' : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'} px-3 py-1.5 rounded-xl text-xs font-bold transition border`}
               >
                 <RefreshCw className="w-3.5 h-3.5 text-amber-500" />
@@ -351,7 +464,7 @@ export const BrainPuzzles: React.FC<BrainPuzzlesProps> = ({
               </button>
 
               {isCorrect === true && (
-                <div className="flex items-center justify-center gap-2 bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 p-3 rounded-2xl text-sm font-bold animate-bounce">
+                <div className="flex items-center justify-center gap-2 bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 p-3 rounded-2xl text-sm font-bold">
                   <CheckCircle2 className="w-5 h-5 text-emerald-400" />
                   <span>{t.puzzles.correct}</span>
                 </div>
@@ -380,7 +493,7 @@ export const BrainPuzzles: React.FC<BrainPuzzlesProps> = ({
             </div>
 
             {isSlidingSolved && (
-              <div className="mb-6 bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 p-3 rounded-2xl text-sm font-bold animate-bounce flex items-center justify-center gap-2">
+              <div className="mb-6 bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 p-3 rounded-2xl text-sm font-bold flex items-center justify-center gap-2">
                 <Award className="w-5 h-5 text-emerald-400" />
                 <span>{t.puzzles.solved} {slidingMoves} {t.puzzles.moves}!</span>
               </div>
@@ -407,3 +520,4 @@ export const BrainPuzzles: React.FC<BrainPuzzlesProps> = ({
     </div>
   );
 };
+

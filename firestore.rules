@@ -32,14 +32,17 @@ service cloud.firestore {
 
     function isValidUserProfile(data, userId) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'totalXp', 'level', 'played', 'wins', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'email', 'displayName', 'totalXp', 'level', 'played', 'wins', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'playerId', 'totalXp', 'level', 'isVip', 'played', 'wins', 'avatarPhotoId', 'createdAt', 'updatedAt'])
         && data.uid is string && data.uid == userId && isValidId(data.uid)
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && (!('playerId' in data) || (data.playerId is string && data.playerId.size() >= 3 && data.playerId.size() <= 32 && isValidId(data.playerId)))
         && data.totalXp is int && data.totalXp >= 0 && data.totalXp <= 10000000
         && data.level is int && data.level >= 1 && data.level <= 500
+        && (!('isVip' in data) || (data.isVip is bool && data.isVip == (data.level >= 100)))
         && data.played is int && data.played >= 0 && data.played <= 1000000
         && data.wins is int && data.wins >= 0 && data.wins <= data.played
+        && (!('avatarPhotoId' in data) || (data.avatarPhotoId is string && data.avatarPhotoId.size() <= 64 && (data.avatarPhotoId == '' || isValidId(data.avatarPhotoId))))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -90,6 +93,110 @@ service cloud.firestore {
         && data.unlockedAt is timestamp;
     }
 
+    function isValidGameProgressRecord(data, userId, gameId) {
+      return data.keys().hasAll(['uid', 'gameId', 'xp', 'level', 'unlockedStage', 'highScore', 'playCount', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'gameId', 'xp', 'level', 'unlockedStage', 'highScore', 'playCount', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.gameId is string && data.gameId == gameId && isValidId(data.gameId) && data.gameId.size() <= 64
+        && data.xp is int && data.xp >= 0 && data.xp <= 10000000
+        && data.level is int && data.level >= 1 && data.level <= 100
+        && data.unlockedStage is int && data.unlockedStage >= 1 && data.unlockedStage <= 100
+        && data.highScore is int && data.highScore >= 0 && data.highScore <= 10000000
+        && data.playCount is int && data.playCount >= 0 && data.playCount <= 1000000
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGalleryPhotoEntry(data, userId, photoId) {
+      return data.keys().hasAll(['uid', 'photoId', 'title', 'description', 'isCustom', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'photoId', 'title', 'description', 'isCustom', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.photoId is string && data.photoId == photoId && isValidId(data.photoId) && data.photoId.size() <= 64
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 80
+        && data.description is string && data.description.size() <= 500
+        && data.isCustom is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPlayerDirectoryEntry(data, playerId) {
+      return data.keys().hasAll(['playerId', 'uid', 'displayName', 'level', 'isVip', 'updatedAt'])
+        && data.keys().hasOnly(['playerId', 'uid', 'displayName', 'level', 'isVip', 'avatarPhotoId', 'updatedAt'])
+        && data.playerId is string && data.playerId == playerId && data.playerId.size() >= 3 && data.playerId.size() <= 32 && isValidId(data.playerId)
+        && data.uid is string && data.uid == request.auth.uid && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && data.level is int && data.level >= 1 && data.level <= 100
+        && data.isVip is bool && data.isVip == (data.level >= 100)
+        && (!('avatarPhotoId' in data) || (data.avatarPhotoId is string && data.avatarPhotoId.size() <= 64 && (data.avatarPhotoId == '' || isValidId(data.avatarPhotoId))))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFriendRequest(data, requestId) {
+      return data.keys().hasAll(['id', 'fromUid', 'fromPlayerId', 'fromName', 'fromLevel', 'toUid', 'toPlayerId', 'toName', 'toLevel', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'fromUid', 'fromPlayerId', 'fromName', 'fromLevel', 'toUid', 'toPlayerId', 'toName', 'toLevel', 'status', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == requestId && isValidId(data.id)
+        && data.fromUid is string && isValidId(data.fromUid)
+        && data.fromPlayerId is string && data.fromPlayerId.size() >= 3 && data.fromPlayerId.size() <= 32 && isValidId(data.fromPlayerId)
+        && data.fromName is string && data.fromName.size() >= 1 && data.fromName.size() <= 80
+        && data.fromLevel is int && data.fromLevel >= 1 && data.fromLevel <= 100
+        && data.toUid is string && isValidId(data.toUid) && data.toUid != data.fromUid
+        && data.toPlayerId is string && data.toPlayerId.size() >= 3 && data.toPlayerId.size() <= 32 && isValidId(data.toPlayerId)
+        && data.toName is string && data.toName.size() >= 1 && data.toName.size() <= 80
+        && data.toLevel is int && data.toLevel >= 1 && data.toLevel <= 100
+        && data.status in ['pending', 'accepted', 'declined']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDirectThread(data, threadId) {
+      return data.keys().hasAll(['threadId', 'participantUids', 'updatedAt'])
+        && data.keys().hasOnly(['threadId', 'participantUids', 'updatedAt'])
+        && data.threadId is string && data.threadId == threadId && isValidId(data.threadId)
+        && data.participantUids is list
+        && data.participantUids.size() == 2
+        && data.participantUids[0] is string && isValidId(data.participantUids[0])
+        && data.participantUids[1] is string && isValidId(data.participantUids[1])
+        && data.participantUids[0] != data.participantUids[1]
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDirectMessage(data) {
+      return data.keys().hasAll(['senderUid', 'senderPlayerId', 'senderName', 'participantUids', 'text', 'createdAt'])
+        && data.keys().hasOnly(['senderUid', 'senderPlayerId', 'senderName', 'participantUids', 'text', 'createdAt'])
+        && data.senderUid is string && data.senderUid == request.auth.uid && isValidId(data.senderUid)
+        && data.senderPlayerId is string && data.senderPlayerId.size() >= 3 && data.senderPlayerId.size() <= 32 && isValidId(data.senderPlayerId)
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 80
+        && data.participantUids is list && data.participantUids.size() == 2
+        && data.participantUids[0] is string && data.participantUids[1] is string
+        && request.auth.uid in data.participantUids
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPlayroomDoc(data, roomId) {
+      return data.keys().hasAll(['roomId', 'hostUid', 'gameType', 'isPrivate', 'participantUids', 'status', 'updatedAt'])
+        && data.keys().hasOnly(['roomId', 'hostUid', 'gameType', 'isPrivate', 'participantUids', 'status', 'updatedAt'])
+        && data.roomId is string && data.roomId == roomId && data.roomId.size() >= 4 && data.roomId.size() <= 32 && isValidId(data.roomId)
+        && data.hostUid is string && isValidId(data.hostUid)
+        && data.gameType in ['xo', 'trivia', 'word']
+        && data.isPrivate is bool
+        && data.participantUids is list && data.participantUids.size() >= 1 && data.participantUids.size() <= 4
+        && data.participantUids[0] is string && isValidId(data.participantUids[0])
+        && data.status in ['waiting', 'playing', 'finished']
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPlayroomMessage(data) {
+      return data.keys().hasAll(['senderUid', 'senderPlayerId', 'senderName', 'participantUids', 'text', 'createdAt'])
+        && data.keys().hasOnly(['senderUid', 'senderPlayerId', 'senderName', 'participantUids', 'text', 'createdAt'])
+        && data.senderUid is string && data.senderUid == request.auth.uid && isValidId(data.senderUid)
+        && data.senderPlayerId is string && data.senderPlayerId.size() >= 3 && data.senderPlayerId.size() <= 32 && isValidId(data.senderPlayerId)
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 80
+        && data.participantUids is list && data.participantUids.size() >= 1 && data.participantUids.size() <= 4
+        && data.participantUids[0] is string
+        && request.auth.uid in data.participantUids
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
     // Private User Profiles (PII isolated to owner)
     match /users/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);
@@ -107,7 +214,7 @@ service cloud.firestore {
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'totalXp', 'level', 'played', 'wins', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'playerId', 'totalXp', 'level', 'isVip', 'played', 'wins', 'avatarPhotoId', 'updatedAt']);
       allow delete: if false;
 
       // Per-user Daily Missions
@@ -160,6 +267,181 @@ service cloud.firestore {
         allow update: if false;
         allow delete: if false;
       }
+
+      // Per-user Private Game XP & 100-Level Stage Progress
+      match /gameProgress/{gameId} {
+        allow get: if isValidId(userId) && isValidId(gameId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(gameId)
+          && isOwner(userId)
+          && isValidGameProgressRecord(incoming(), userId, gameId)
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(gameId)
+          && isOwner(userId)
+          && isValidGameProgressRecord(incoming(), userId, gameId)
+          && incoming().uid == existing().uid
+          && incoming().gameId == existing().gameId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['xp', 'level', 'unlockedStage', 'highScore', 'playCount', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      // Per-user Private Photo Gallery Metadata & Personal Descriptions
+      match /gallery/{photoId} {
+        allow get: if isValidId(userId) && isValidId(photoId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(photoId)
+          && isOwner(userId)
+          && isValidGalleryPhotoEntry(incoming(), userId, photoId)
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(photoId)
+          && isOwner(userId)
+          && isValidGalleryPhotoEntry(incoming(), userId, photoId)
+          && incoming().uid == existing().uid
+          && incoming().photoId == existing().photoId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'isCustom', 'updatedAt']);
+        allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(photoId) && isOwner(userId);
+      }
+    }
+
+    // Public Non-PII Player Directory (Lookup by Player ID, no email/PII)
+    match /playerDirectory/{playerId} {
+      allow get: if isValidId(playerId);
+      allow list: if request.query.limit <= 20;
+      allow create: if isVerifiedUser()
+        && isValidId(playerId)
+        && isValidPlayerDirectoryEntry(incoming(), playerId)
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(playerId)
+        && isValidPlayerDirectoryEntry(incoming(), playerId)
+        && incoming().uid == existing().uid
+        && incoming().playerId == existing().playerId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'level', 'isVip', 'avatarPhotoId', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Cross-user Friend Requests (Participant-Isolated)
+    match /friendRequests/{requestId} {
+      allow get: if isSignedIn() && isValidId(requestId) && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid);
+      allow list: if isSignedIn() && request.query.limit <= 50 && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
+      allow create: if isVerifiedUser()
+        && isValidId(requestId)
+        && isValidFriendRequest(incoming(), requestId)
+        && incoming().fromUid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(requestId)
+        && isValidFriendRequest(incoming(), requestId)
+        && incoming().id == existing().id
+        && incoming().fromUid == existing().fromUid
+        && incoming().toUid == existing().toUid
+        && incoming().fromPlayerId == existing().fromPlayerId
+        && incoming().toPlayerId == existing().toPlayerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().status == 'pending'
+        && (
+          (request.auth.uid == existing().toUid && incoming().status in ['accepted', 'declined'] && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
+          (request.auth.uid == existing().fromUid && incoming().status == 'declined' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        );
+      allow delete: if isVerifiedUser() && isValidId(requestId) && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid);
+    }
+
+    // Private 1-on-1 Direct Threads & Messages (Master Gate + Bounded Participants)
+    match /directThreads/{threadId} {
+      allow get: if isSignedIn() && isValidId(threadId) && request.auth.uid in existing().participantUids;
+      allow list: if isSignedIn() && request.query.limit <= 30 && request.auth.uid in resource.data.participantUids;
+      allow create: if isVerifiedUser()
+        && isValidId(threadId)
+        && isValidDirectThread(incoming(), threadId)
+        && request.auth.uid in incoming().participantUids
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(threadId)
+        && isValidDirectThread(incoming(), threadId)
+        && request.auth.uid in existing().participantUids
+        && incoming().threadId == existing().threadId
+        && incoming().participantUids == existing().participantUids
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['updatedAt']);
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow get: if isSignedIn()
+          && isValidId(threadId)
+          && isValidId(messageId)
+          && request.auth.uid in get(/databases/$(database)/documents/directThreads/$(threadId)).data.participantUids;
+        allow list: if isSignedIn()
+          && isValidId(threadId)
+          && request.query.limit <= 50
+          && request.auth.uid in resource.data.participantUids;
+        allow create: if isVerifiedUser()
+          && isValidId(threadId)
+          && isValidId(messageId)
+          && isValidDirectMessage(incoming())
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/directThreads/$(threadId))
+          && incoming().participantUids == get(/databases/$(database)/documents/directThreads/$(threadId)).data.participantUids
+          && request.auth.uid in get(/databases/$(database)/documents/directThreads/$(threadId)).data.participantUids;
+        allow update, delete: if false;
+      }
+    }
+
+    // Online Cross-Device Multiplayer Playrooms & Private Room Chat (Master Gate)
+    match /playrooms/{roomId} {
+      allow get: if isSignedIn() && isValidId(roomId) && (!existing().isPrivate || request.auth.uid in existing().participantUids);
+      allow list: if isSignedIn() && request.query.limit <= 30 && (resource.data.isPrivate == false || request.auth.uid in resource.data.participantUids);
+      allow create: if isVerifiedUser()
+        && isValidId(roomId)
+        && isValidPlayroomDoc(incoming(), roomId)
+        && incoming().hostUid == request.auth.uid
+        && request.auth.uid in incoming().participantUids
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(roomId)
+        && isValidPlayroomDoc(incoming(), roomId)
+        && existing().status != 'finished'
+        && incoming().roomId == existing().roomId
+        && incoming().hostUid == existing().hostUid
+        && incoming().updatedAt == request.time
+        && (
+          (request.auth.uid == existing().hostUid && incoming().diff(existing()).affectedKeys().hasOnly(['gameType', 'isPrivate', 'participantUids', 'status', 'updatedAt'])) ||
+          (request.auth.uid in incoming().participantUids && incoming().diff(existing()).affectedKeys().hasOnly(['participantUids', 'status', 'updatedAt']))
+        );
+      allow delete: if isVerifiedUser() && isValidId(roomId) && existing().hostUid == request.auth.uid;
+
+      match /messages/{messageId} {
+        allow get: if isSignedIn()
+          && isValidId(roomId)
+          && isValidId(messageId)
+          && request.auth.uid in get(/databases/$(database)/documents/playrooms/$(roomId)).data.participantUids;
+        allow list: if isSignedIn()
+          && isValidId(roomId)
+          && request.query.limit <= 50
+          && request.auth.uid in resource.data.participantUids;
+        allow create: if isVerifiedUser()
+          && isValidId(roomId)
+          && isValidId(messageId)
+          && isValidPlayroomMessage(incoming())
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/playrooms/$(roomId))
+          && request.auth.uid in get(/databases/$(database)/documents/playrooms/$(roomId)).data.participantUids
+          && incoming().participantUids == get(/databases/$(database)/documents/playrooms/$(roomId)).data.participantUids;
+        allow update, delete: if false;
+      }
     }
 
     // Public Non-PII Leaderboard (each user owns their own entryId == uid)
@@ -183,14 +465,35 @@ service cloud.firestore {
 
     function isValidChatMessage(data) {
       return data.keys().hasAll(['uid', 'senderName', 'text', 'createdAt'])
-        && data.keys().hasOnly(['uid', 'senderName', 'text', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'playerId', 'senderName', 'senderLevel', 'isVip', 'text', 'createdAt'])
         && data.uid is string && isValidId(data.uid)
+        && (!('playerId' in data) || (data.playerId is string && data.playerId.size() <= 32 && isValidId(data.playerId)))
         && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 80
+        && (!('senderLevel' in data) || (data.senderLevel is int && data.senderLevel >= 1 && data.senderLevel <= 100))
+        && (!('isVip' in data) || (data.isVip is bool))
         && data.text is string && data.text.size() >= 1 && data.text.size() <= 500
         && data.createdAt is timestamp;
     }
 
-    // Public Real-Time Chat Messages
+    function isPortalOwner() {
+      return isSignedIn() && (
+        request.auth.token.email == 'aza12ghmi80@gmail.com' ||
+        request.auth.uid == 'user_aza12ghmi80' ||
+        request.auth.uid == 'user_owner'
+      );
+    }
+
+    function isValidFeedbackEntry(data, feedbackId) {
+      return data.keys().hasAll(['id', 'authorName', 'rating', 'category', 'message', 'createdAt'])
+        && data.id is string && data.id == feedbackId && isValidId(data.id)
+        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 80
+        && data.rating is int && data.rating >= 1 && data.rating <= 5
+        && data.category in ['gameplay', 'bug', 'suggestion', 'audio_visual', 'compliment', 'other']
+        && data.message is string && data.message.size() >= 3 && data.message.size() <= 1000
+        && data.createdAt is timestamp;
+    }
+
+    // Public Real-Time General Chat Messages
     match /chatMessages/{messageId} {
       allow get, list: if request.query.limit <= 50;
       allow create: if isVerifiedUser()
@@ -199,6 +502,15 @@ service cloud.firestore {
         && incoming().createdAt == request.time;
       allow update, delete: if false;
     }
+
+    // User Feedback Submissions & Protected Owner Dashboard
+    match /feedbacks/{feedbackId} {
+      allow get: if isValidId(feedbackId) && isPortalOwner();
+      allow list: if isPortalOwner() && request.query.limit <= 50;
+      allow create: if isValidId(feedbackId)
+        && isValidFeedbackEntry(incoming(), feedbackId)
+        && incoming().createdAt == request.time;
+      allow update, delete: if isPortalOwner();
+    }
   }
 }
-

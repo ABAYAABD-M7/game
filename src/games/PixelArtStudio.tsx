@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Language } from '../locales/translations';
 import {
   PIXEL_ART_LEVELS,
@@ -7,6 +7,12 @@ import {
   floodFillPixelGrid,
 } from '../utils/pixelArtLevels';
 import { getArcadeProgress, savePixelArtDraft } from '../utils/arcadeProgress';
+import { DIFFICULTY_CONFIGS, GamePowerUpProps } from '../utils/storeAndDifficulty';
+import {
+  MAX_GAME_LEVEL,
+  calculateStageRewardPoints,
+  clampStageLevel,
+} from '../utils/stageProgression';
 import { sfx } from '../utils/audio';
 import {
   Palette,
@@ -19,9 +25,11 @@ import {
   Download,
   CheckCircle2,
   Sparkles,
+  Lock,
+  ArrowRight,
 } from 'lucide-react';
 
-interface PixelArtStudioProps {
+interface PixelArtStudioProps extends GamePowerUpProps {
   lang: Language;
   theme?: string;
   currentUser: string | null;
@@ -35,28 +43,63 @@ export const PixelArtStudio: React.FC<PixelArtStudioProps> = ({
   currentUser,
   bestScore,
   onRecordScore,
+  difficulty = 'medium',
+  scoreMultiplier = 1,
+  hintTick = 0,
+  skipTick = 0,
+  currentLevel = 1,
+  unlockedLevel = 1,
+  onSelectStage,
 }) => {
   const isAr = lang === 'ar';
   const isLight = theme === 'light';
+  const diffCfg = DIFFICULTY_CONFIGS[difficulty];
+  const maxUnlocked = clampStageLevel(unlockedLevel);
 
   const initialProgress = useMemo(() => getArcadeProgress(currentUser), [currentUser]);
   const [completedLevels, setCompletedLevels] = useState<number[]>(
     initialProgress.pixelCompletedLevels
   );
-  const [activeLevelNum, setActiveLevelNum] = useState<number>(1);
-  const level = PIXEL_ART_LEVELS[activeLevelNum - 1];
+  const [activeLevelNum, setActiveLevelNum] = useState<number>(() =>
+    Math.min(clampStageLevel(currentLevel), maxUnlocked)
+  );
+  const level = PIXEL_ART_LEVELS[activeLevelNum - 1] ?? PIXEL_ART_LEVELS[0];
+  const stageReward = calculateStageRewardPoints(level.level, scoreMultiplier);
 
   const [grid, setGrid] = useState<number[][]>(() => {
-    const draft = initialProgress.pixelArtDrafts[1];
+    const draft = initialProgress.pixelArtDrafts[activeLevelNum];
     if (draft && draft.length === level.size) return draft;
     return createEmptyPixelGrid(level.size);
   });
 
   const [selectedColorIdx, setSelectedColorIdx] = useState<number>(1);
   const [tool, setTool] = useState<'paint' | 'fill' | 'erase'>('paint');
-  const [showGhostGuide, setShowGhostGuide] = useState<boolean>(true);
+  const [showGhostGuide, setShowGhostGuide] = useState<boolean>(difficulty !== 'challenging');
   const [isDrawing, setIsDrawing] = useState<boolean>(false);
   const [justCompleted, setJustCompleted] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (difficulty === 'easy') setShowGhostGuide(true);
+    if (difficulty === 'challenging') setShowGhostGuide(false);
+  }, [difficulty]);
+
+  useEffect(() => {
+    const safeLvl = Math.min(clampStageLevel(currentLevel), maxUnlocked);
+    if (safeLvl !== activeLevelNum) {
+      const targetLvl = PIXEL_ART_LEVELS[safeLvl - 1] ?? PIXEL_ART_LEVELS[0];
+      const progress = getArcadeProgress(currentUser);
+      const saved = progress.pixelArtDrafts[safeLvl];
+      setActiveLevelNum(safeLvl);
+      setGrid(
+        saved && saved.length === targetLvl.size
+          ? saved
+          : createEmptyPixelGrid(targetLvl.size)
+      );
+      setSelectedColorIdx(1);
+      setTool('paint');
+      setJustCompleted(false);
+    }
+  }, [currentLevel, maxUnlocked, activeLevelNum, currentUser]);
 
   const accuracy = useMemo(
     () => calculatePixelArtAccuracy(grid, level.target),
@@ -64,8 +107,13 @@ export const PixelArtStudio: React.FC<PixelArtStudioProps> = ({
   );
 
   const selectLevel = (lvlNum: number) => {
+    if (lvlNum > maxUnlocked) {
+      onSelectStage?.(lvlNum);
+      return;
+    }
     sfx.playClick();
-    const targetLvl = PIXEL_ART_LEVELS[lvlNum - 1];
+    onSelectStage?.(lvlNum);
+    const targetLvl = PIXEL_ART_LEVELS[lvlNum - 1] ?? PIXEL_ART_LEVELS[0];
     const progress = getArcadeProgress(currentUser);
     const saved = progress.pixelArtDrafts[lvlNum];
     setActiveLevelNum(lvlNum);
@@ -90,10 +138,34 @@ export const PixelArtStudio: React.FC<PixelArtStudioProps> = ({
         ? completedLevels
         : [...completedLevels, level.level].sort((a, b) => a - b);
       setCompletedLevels(updatedCompleted);
-      const studioScore = updatedCompleted.length * 250 + level.size * 25;
-      onRecordScore(studioScore, true, { completedPixelLevel: level.level });
+      onRecordScore(stageReward, true, { completedPixelLevel: level.level });
     }
   };
+
+  // Store Smart Hint: auto-fill up to 6 missing target pixels
+  React.useEffect(() => {
+    if (hintTick <= 0) return;
+    let remaining = 6;
+    const next = grid.map((row, r) =>
+      row.map((cell, c) => {
+        if (remaining > 0 && level.target[r][c] !== 0 && cell !== level.target[r][c]) {
+          remaining--;
+          return level.target[r][c];
+        }
+        return cell;
+      })
+    );
+    commitGrid(next);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hintTick]);
+
+  // Store Skip: complete current level artwork cleanly
+  React.useEffect(() => {
+    if (skipTick <= 0) return;
+    const solved = level.target.map((row) => [...row]);
+    commitGrid(solved);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [skipTick]);
 
   const applyCellAction = (r: number, c: number) => {
     const colorToUse = tool === 'erase' ? 0 : selectedColorIdx;
@@ -178,19 +250,19 @@ export const PixelArtStudio: React.FC<PixelArtStudioProps> = ({
             </div>
             <div>
               <h2 className="text-xl sm:text-2xl font-black">
-                {isAr ? 'استوديو فن البكسل (20 مستوى)' : '20-Level Pixel Art Studio'}
+                {isAr ? `استوديو فن البكسل (${MAX_GAME_LEVEL} مستوى)` : `${MAX_GAME_LEVEL}-Level Pixel Art Studio`}
               </h2>
               <p className={`text-xs ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
                 {isAr
-                  ? 'ارسم النماذج الـ 20 بدقة أو ابتكر لوحاتك وصدّرها بصيغة PNG'
-                  : 'Complete all 20 curated pixel-art levels with fill tools, live match meter & PNG export'}
+                  ? `${diffCfg.labelAr} · المرحلة ${level.level}/${MAX_GAME_LEVEL} · مكافأة الفوز: +${stageReward} نقطة`
+                  : `${diffCfg.labelEn} · Level ${level.level}/${MAX_GAME_LEVEL} · Win Reward: +${stageReward} pts`}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2.5 flex-wrap" dir="ltr">
             <div className={`px-3.5 py-2 rounded-xl border text-xs font-bold tabular-nums ${isLight ? 'bg-slate-100 border-slate-200' : 'bg-slate-900 border-slate-800'}`}>
-              LEVELS: <span className="text-emerald-400" data-testid="pixel-levels-completed">{completedLevels.length} / 20</span>
+              LEVELS: <span className="text-emerald-400" data-testid="pixel-levels-completed">{completedLevels.length} / {MAX_GAME_LEVEL}</span>
             </div>
             <div className={`px-3.5 py-2 rounded-xl border text-xs font-bold tabular-nums ${isLight ? 'bg-slate-100 border-slate-200' : 'bg-slate-900 border-slate-800'}`}>
               BEST: <span className="text-amber-400">{bestScore}</span>
@@ -198,23 +270,30 @@ export const PixelArtStudio: React.FC<PixelArtStudioProps> = ({
           </div>
         </div>
 
-        {/* 20-Level Selector Strip */}
+        {/* 50-Level Sequential Selector Strip */}
         <div className="mb-6">
           <div className="text-xs font-bold text-slate-400 mb-2">
-            {isAr ? 'اختر المستوى (1 إلى 20)' : 'Select Level (1–20)'}
+            {isAr ? `اختر المستوى المتاح (1 إلى ${MAX_GAME_LEVEL}) — تُفتح المراحل بالتسلسل` : `Select Unlocked Level (1–${MAX_GAME_LEVEL}) — Sequential Progression`}
           </div>
-          <div className="grid grid-cols-5 sm:grid-cols-10 gap-2" dir="ltr">
+          <div className="grid grid-cols-5 sm:grid-cols-10 gap-2 max-h-48 overflow-y-auto pe-1" dir="ltr">
             {PIXEL_ART_LEVELS.map((lvl) => {
               const done = completedLevels.includes(lvl.level);
               const isActive = lvl.level === activeLevelNum;
+              const isLocked = lvl.level > maxUnlocked;
               return (
                 <button
                   key={lvl.level}
                   type="button"
+                  disabled={isLocked}
+                  data-locked={isLocked ? 'true' : 'false'}
                   data-testid={`pixel-level-btn-${lvl.level}`}
                   onClick={() => selectLevel(lvl.level)}
                   className={`py-2 px-2 rounded-xl border text-xs font-black flex items-center justify-center gap-1 transition ${
-                    isActive
+                    isLocked
+                      ? isLight
+                        ? 'bg-slate-100/60 border-slate-200 text-slate-400 cursor-not-allowed opacity-55'
+                        : 'bg-slate-950/60 border-slate-800/70 text-slate-600 cursor-not-allowed opacity-55'
+                      : isActive
                       ? 'bg-violet-500 text-white border-violet-300 shadow-lg'
                       : done
                       ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-400 hover:bg-emerald-500/25'
@@ -224,7 +303,7 @@ export const PixelArtStudio: React.FC<PixelArtStudioProps> = ({
                   }`}
                 >
                   <span>{lvl.level}</span>
-                  {done && <CheckCircle2 className="w-3 h-3" />}
+                  {isLocked ? <Lock className="w-3 h-3" /> : done && <CheckCircle2 className="w-3 h-3" />}
                 </button>
               );
             })}
@@ -313,15 +392,17 @@ export const PixelArtStudio: React.FC<PixelArtStudioProps> = ({
             {accuracy.isComplete && (
               <div className="mt-4 w-full max-w-md p-3.5 rounded-2xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-400 flex items-center justify-between gap-3">
                 <span className="text-sm font-black">
-                  {isAr ? 'عمل متقن! اكتمل المستوى 100%' : 'Masterpiece! Level 100% Complete'}
+                  {isAr ? `عمل متقن! (+${stageReward} نقطة)` : `Masterpiece! Level Complete (+${stageReward} pts)`}
                 </span>
-                {level.level < 20 && (
+                {level.level < MAX_GAME_LEVEL && (
                   <button
                     type="button"
+                    data-testid="next-stage-btn"
                     onClick={() => selectLevel(level.level + 1)}
-                    className="px-3.5 py-1.5 rounded-xl bg-emerald-500 text-slate-950 font-black text-xs hover:bg-emerald-400 transition"
+                    className="px-3.5 py-1.5 rounded-xl bg-emerald-500 text-slate-950 font-black text-xs hover:bg-emerald-400 inline-flex items-center gap-1 transition"
                   >
-                    {isAr ? 'المستوى التالي' : 'Next Level'}
+                    <span>{isAr ? `المستوى ${level.level + 1}` : `Next Level (${level.level + 1})`}</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
                   </button>
                 )}
               </div>

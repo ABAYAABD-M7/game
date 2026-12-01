@@ -1,3 +1,10 @@
+import {
+  MAX_XP_LEVEL,
+  computeLevelFromXp,
+  getProfileLevelTitle,
+  getXpThresholdForLevel,
+} from './stageProgression';
+
 export interface DailyMission {
   id: string;
   type: 'win_xo' | 'answer_trivia' | 'steal_points' | 'solve_puzzle' | 'voice_challenge' | 'score_high_trivia';
@@ -16,10 +23,13 @@ export interface DailyMission {
 export interface UserProgress {
   totalXp: number;
   level: number;
+  maxLevel: number;
+  isMaxLevel: boolean;
   levelTitleEn: string;
   levelTitleAr: string;
   nextLevelXp: number;
   prevLevelXp: number;
+  progressPct: number;
   completedMissionsCount: number;
 }
 
@@ -92,14 +102,23 @@ const MISSIONS_POOL: Omit<DailyMission, 'current' | 'completed' | 'claimed'>[] =
   },
 ];
 
-const LEVEL_THRESHOLDS = [
-  { level: 1, xp: 0, titleEn: 'Novice Adventurer', titleAr: 'مغامر مبتدئ' },
-  { level: 2, xp: 400, titleEn: 'Clever Strategist', titleAr: 'استراتيجي ذكي' },
-  { level: 3, xp: 900, titleEn: 'Trivia Champion', titleAr: 'بطل المسابقات' },
-  { level: 4, xp: 1600, titleEn: 'Master of Oasis', titleAr: 'سيد الواحة' },
-  { level: 5, xp: 2500, titleEn: 'Legend of Ilyas', titleAr: 'أسطورة إلياس' },
-  { level: 6, xp: 4000, titleEn: 'Supreme Grandmaster', titleAr: 'الأسطورة الخالدة' },
-];
+export function evaluateProfileProgress(xp: number, completedCount: number = 0): UserProgress {
+  const snap = computeLevelFromXp(xp, getXpThresholdForLevel, MAX_XP_LEVEL);
+  const rankTitle = getProfileLevelTitle(snap.level);
+
+  return {
+    totalXp: snap.totalXp,
+    level: snap.level,
+    maxLevel: MAX_XP_LEVEL,
+    isMaxLevel: snap.isMaxLevel,
+    levelTitleEn: rankTitle.titleEn,
+    levelTitleAr: rankTitle.titleAr,
+    prevLevelXp: snap.prevLevelXp,
+    nextLevelXp: snap.nextLevelXp,
+    progressPct: snap.progressPct,
+    completedMissionsCount: completedCount,
+  };
+}
 
 export const getUserProgress = (userEmail: string | null): UserProgress => {
   const key = `ilyas_user_xp_${userEmail || 'guest'}`;
@@ -118,26 +137,7 @@ export const getUserProgress = (userEmail: string | null): UserProgress => {
     }
   }
 
-  let currentLevel = LEVEL_THRESHOLDS[0];
-  let nextLevel = LEVEL_THRESHOLDS[1];
-
-  for (let i = LEVEL_THRESHOLDS.length - 1; i >= 0; i--) {
-    if (xp >= LEVEL_THRESHOLDS[i].xp) {
-      currentLevel = LEVEL_THRESHOLDS[i];
-      nextLevel = LEVEL_THRESHOLDS[i + 1] || { level: currentLevel.level + 1, xp: currentLevel.xp + 2000, titleEn: 'Supreme Legend', titleAr: 'أسطورة لا تُقهر' };
-      break;
-    }
-  }
-
-  return {
-    totalXp: xp,
-    level: currentLevel.level,
-    levelTitleEn: currentLevel.titleEn,
-    levelTitleAr: currentLevel.titleAr,
-    prevLevelXp: currentLevel.xp,
-    nextLevelXp: nextLevel.xp,
-    completedMissionsCount: completedCount,
-  };
+  return evaluateProfileProgress(xp, completedCount);
 };
 
 export const addXp = (
@@ -147,7 +147,7 @@ export const addXp = (
 ): UserProgress => {
   const key = `ilyas_user_xp_${userEmail || 'guest'}`;
   const current = getUserProgress(userEmail);
-  const newXp = current.totalXp + amount;
+  const newXp = Math.max(0, current.totalXp + Math.round(amount));
   if (typeof window !== 'undefined') {
     localStorage.setItem(
       key,

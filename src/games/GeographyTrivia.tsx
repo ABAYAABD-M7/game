@@ -1,56 +1,145 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Language } from '../locales/translations';
-import { GEO_QUESTIONS, GeoQuestion, scoreGeographyAnswer } from '../utils/geographyQuestions';
+import { GEO_QUESTIONS, GeoQuestion } from '../utils/geographyQuestions';
+import { DIFFICULTY_CONFIGS, GamePowerUpProps } from '../utils/storeAndDifficulty';
+import {
+  MAX_GAME_LEVEL,
+  calculateStageRewardPoints,
+} from '../utils/stageProgression';
 import { sfx } from '../utils/audio';
-import { Globe, Play, RotateCcw, Trophy, CheckCircle2, XCircle, Compass } from 'lucide-react';
+import { Globe, Play, RotateCcw, Trophy, CheckCircle2, XCircle, Compass, ArrowRight } from 'lucide-react';
 
-interface GeographyTriviaProps {
+interface GeographyTriviaProps extends GamePowerUpProps {
   lang: Language;
   theme?: string;
   bestScore: number;
   onRecordScore: (score: number, won: boolean) => void;
 }
 
-const ROUND_SIZE = 8;
-const SECONDS_PER_Q = 15;
-
 export const GeographyTrivia: React.FC<GeographyTriviaProps> = ({
   lang,
   theme,
   bestScore,
   onRecordScore,
+  difficulty = 'medium',
+  scoreMultiplier = 1,
+  isTimeFrozen = false,
+  hintTick = 0,
+  skipTick = 0,
+  extraTimeTick = 0,
+  currentLevel = 1,
+  onSelectStage,
 }) => {
   const isAr = lang === 'ar';
   const isLight = theme === 'light';
+  const diffCfg = DIFFICULTY_CONFIGS[difficulty];
+  const stageReward = calculateStageRewardPoints(currentLevel, scoreMultiplier);
+  const roundSize = Math.min(7, 3 + Math.floor((currentLevel - 1) / 10));
+  const requiredCorrect = currentLevel <= 25
+    ? Math.max(2, Math.ceil(roundSize * 0.65))
+    : Math.max(3, Math.ceil(roundSize * 0.8));
+  const secondsPerQ = Math.max(
+    8,
+    Math.round((22 - (currentLevel - 1) * 0.25) * diffCfg.timeMultiplier)
+  );
 
   const [phase, setPhase] = useState<'title' | 'playing' | 'gameover'>('title');
+  const [stageWon, setStageWon] = useState(false);
   const [questions, setQuestions] = useState<GeoQuestion[]>([]);
   const [index, setIndex] = useState(0);
   const [score, setScore] = useState(0);
   const [streak, setStreak] = useState(0);
   const [correctCount, setCorrectCount] = useState(0);
-  const [timeLeft, setTimeLeft] = useState(SECONDS_PER_Q);
+  const [timeLeft, setTimeLeft] = useState(secondsPerQ);
   const [pickedIndex, setPickedIndex] = useState<number | null>(null);
+  const [eliminatedIndices, setEliminatedIndices] = useState<number[]>([]);
 
   const reportedRef = useRef(false);
   const currentQ = questions[index];
 
-  const startQuiz = () => {
-    sfx.playClick();
-    const shuffled = [...GEO_QUESTIONS].sort(() => Math.random() - 0.5).slice(0, ROUND_SIZE);
+  useEffect(() => {
     reportedRef.current = false;
-    setQuestions(shuffled);
+    setStageWon(false);
+    setQuestions([]);
     setIndex(0);
     setScore(0);
     setStreak(0);
     setCorrectCount(0);
-    setTimeLeft(SECONDS_PER_Q);
+    setTimeLeft(secondsPerQ);
     setPickedIndex(null);
+    setEliminatedIndices([]);
+    setPhase('title');
+  }, [currentLevel, secondsPerQ]);
+
+  const startQuiz = () => {
+    sfx.playClick();
+    const total = GEO_QUESTIONS.length;
+    const picked: GeoQuestion[] = [];
+    for (let i = 0; i < roundSize; i++) {
+      picked.push(GEO_QUESTIONS[((currentLevel - 1) * 3 + i * 5) % total]);
+    }
+    reportedRef.current = false;
+    setStageWon(false);
+    setQuestions(picked);
+    setIndex(0);
+    setScore(0);
+    setStreak(0);
+    setCorrectCount(0);
+    setTimeLeft(secondsPerQ);
+    setPickedIndex(null);
+    setEliminatedIndices([]);
     setPhase('playing');
   };
 
+  // Extra time (+15s)
   useEffect(() => {
-    if (phase !== 'playing' || pickedIndex !== null) return;
+    if (extraTimeTick > 0 && phase === 'playing' && pickedIndex === null) {
+      setTimeLeft((prev) => prev + 15);
+    }
+  }, [extraTimeTick, phase, pickedIndex]);
+
+  // Smart Hint: Eliminate 2 wrong options
+  useEffect(() => {
+    if (hintTick > 0 && phase === 'playing' && pickedIndex === null && currentQ) {
+      const wrongOpts = [0, 1, 2, 3].filter(
+        (idx) => idx !== currentQ.correctIndex && !eliminatedIndices.includes(idx)
+      );
+      setEliminatedIndices((prev) => [...prev, ...wrongOpts.slice(0, 2)]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hintTick]);
+
+  const finishStage = (finalCorrect: number) => {
+    const won = finalCorrect >= requiredCorrect;
+    const earned = won ? stageReward : 0;
+    setStageWon(won);
+    setScore(earned);
+    setPhase('gameover');
+    if (!reportedRef.current) {
+      reportedRef.current = true;
+      onRecordScore(earned, won);
+    }
+  };
+
+  // Question Skip: Count question as correct and advance
+  useEffect(() => {
+    if (skipTick > 0 && phase === 'playing' && currentQ) {
+      const nextCorrect = correctCount + 1;
+      setCorrectCount(nextCorrect);
+      if (index + 1 >= questions.length) {
+        finishStage(nextCorrect);
+      } else {
+        setIndex((i) => i + 1);
+        setPickedIndex(null);
+        setEliminatedIndices([]);
+        setTimeLeft(secondsPerQ);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [skipTick]);
+
+  useEffect(() => {
+    if (phase !== 'playing' || pickedIndex !== null || isTimeFrozen) return;
     const timer = window.setInterval(() => {
       setTimeLeft((prev) => {
         if (prev <= 1) {
@@ -64,7 +153,7 @@ export const GeographyTrivia: React.FC<GeographyTriviaProps> = ({
       });
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [phase, pickedIndex, index]);
+  }, [phase, pickedIndex, index, isTimeFrozen]);
 
   const handleSelectOption = (optIdx: number) => {
     if (phase !== 'playing' || pickedIndex !== null || !currentQ) return;
@@ -73,9 +162,7 @@ export const GeographyTrivia: React.FC<GeographyTriviaProps> = ({
     const isCorrect = optIdx === currentQ.correctIndex;
     if (isCorrect) {
       sfx.playSuccess();
-      const { points, nextStreak } = scoreGeographyAnswer(true, timeLeft, streak);
-      setScore((s) => s + points);
-      setStreak(nextStreak);
+      setStreak((st) => st + 1);
       setCorrectCount((c) => c + 1);
     } else {
       sfx.playError();
@@ -86,15 +173,12 @@ export const GeographyTrivia: React.FC<GeographyTriviaProps> = ({
   const handleNextQuestion = () => {
     sfx.playClick();
     if (index + 1 >= questions.length) {
-      setPhase('gameover');
-      if (!reportedRef.current) {
-        reportedRef.current = true;
-        onRecordScore(score, correctCount >= Math.ceil(questions.length / 2));
-      }
+      finishStage(correctCount);
     } else {
       setIndex((i) => i + 1);
       setPickedIndex(null);
-      setTimeLeft(SECONDS_PER_Q);
+      setEliminatedIndices([]);
+      setTimeLeft(secondsPerQ);
     }
   };
 
@@ -116,20 +200,20 @@ export const GeographyTrivia: React.FC<GeographyTriviaProps> = ({
               </h2>
               <p className={`text-xs ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
                 {isAr
-                  ? 'اختبر معلوماتك عن العواصم والأنهار والمعالم العربية والعالمية'
-                  : 'Explore capitals, rivers, peaks, and landmarks across continents'}
+                  ? `المرحلة ${currentLevel}/${MAX_GAME_LEVEL} · المطلوب ${requiredCorrect}/${roundSize} · ${secondsPerQ}ث/سؤال · +${stageReward} نقطة`
+                  : `Stage ${currentLevel}/${MAX_GAME_LEVEL} · Pass ${requiredCorrect}/${roundSize} · ${secondsPerQ}s/Q · +${stageReward} pts`}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2.5" dir="ltr">
             <div className={`px-3.5 py-2 rounded-xl border text-xs font-bold tabular-nums ${isLight ? 'bg-slate-100 border-slate-200' : 'bg-slate-900 border-slate-800'}`}>
-              <span className="text-slate-400 me-1.5">{isAr ? 'الأفضل' : 'BEST'}:</span>
-              <span className="text-amber-400">{Math.max(bestScore, score)}</span>
+              <span className="text-slate-400 me-1.5">PASS:</span>
+              <span className="text-emerald-400">{correctCount}/{requiredCorrect}</span>
             </div>
             <div className={`px-3.5 py-2 rounded-xl border text-xs font-bold tabular-nums ${isLight ? 'bg-slate-100 border-slate-200' : 'bg-slate-900 border-slate-800'}`}>
-              <span className="text-slate-400 me-1.5">{isAr ? 'النقاط' : 'SCORE'}:</span>
-              <span className="text-emerald-400">{score}</span>
+              <span className="text-slate-400 me-1.5">{isAr ? 'الأفضل' : 'BEST'}:</span>
+              <span className="text-amber-400">{Math.max(bestScore, score)}</span>
             </div>
           </div>
         </div>
@@ -138,12 +222,12 @@ export const GeographyTrivia: React.FC<GeographyTriviaProps> = ({
           <div className="py-12 text-center flex flex-col items-center">
             <Compass className="w-14 h-14 text-emerald-400 mb-3" />
             <h3 className="text-xl font-black mb-2">
-              {isAr ? `${ROUND_SIZE} جولات جغرافية سريعة` : `${ROUND_SIZE}-Question Atlas Challenge`}
+              {isAr ? `المرحلة ${currentLevel}: ${roundSize} أسئلة جغرافية` : `Stage ${currentLevel}: ${roundSize}-Question Atlas`}
             </h3>
             <p className={`text-sm max-w-md mb-6 ${isLight ? 'text-slate-600' : 'text-slate-400'}`}>
               {isAr
-                ? 'كل إجابة سريعة وصحيحة تضاعف رصيدك وتبني سلسلة الانتصارات مع حقائق جغرافية ممتعة.'
-                : 'Fast answers and unbroken streaks boost your multiplier, with bite-sized atlas facts on every turn.'}
+                ? `أجب عن ${requiredCorrect} من أصل ${roundSize} أسئلة بشكل صحيح خلال ${secondsPerQ}ث لكل سؤال لتربح +${stageReward} نقطة.`
+                : `Answer at least ${requiredCorrect} of ${roundSize} questions within ${secondsPerQ}s each to win +${stageReward} pts.`}
             </p>
             <button
               type="button"
@@ -152,7 +236,7 @@ export const GeographyTrivia: React.FC<GeographyTriviaProps> = ({
               className="px-7 py-3.5 rounded-2xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 font-black text-sm shadow-xl flex items-center gap-2 transition"
             >
               <Play className="w-4 h-4 fill-slate-950" />
-              <span>{isAr ? 'ابدأ الرحلة الجغرافية' : 'Start Geography Quiz'}</span>
+              <span>{isAr ? `ابدأ المرحلة ${currentLevel}` : `Start Stage ${currentLevel}`}</span>
             </button>
           </div>
         )}
@@ -163,8 +247,8 @@ export const GeographyTrivia: React.FC<GeographyTriviaProps> = ({
               <span className="text-emerald-400">
                 Q {index + 1} / {questions.length} · {isAr ? currentQ.regionAr : currentQ.regionEn}
               </span>
-              <span className={timeLeft <= 4 ? 'text-rose-400' : 'text-amber-400'}>
-                {timeLeft}s · {streak}x {isAr ? 'سلسلة' : 'Streak'}
+              <span className={isTimeFrozen ? 'text-sky-400' : timeLeft <= 4 ? 'text-rose-400' : 'text-amber-400'}>
+                {isTimeFrozen ? '❄️ ' : ''}{timeLeft}s · {streak}x {isAr ? 'سلسلة' : 'Streak'}
               </span>
             </div>
 
@@ -177,6 +261,7 @@ export const GeographyTrivia: React.FC<GeographyTriviaProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-5">
               {(isAr ? currentQ.optionsAr : currentQ.optionsEn).map((opt, optIdx) => {
                 const answered = pickedIndex !== null;
+                const isEliminated = eliminatedIndices.includes(optIdx);
                 const isCorrectOpt = optIdx === currentQ.correctIndex;
                 const isPickedWrong = answered && pickedIndex === optIdx && !isCorrectOpt;
 
@@ -184,7 +269,9 @@ export const GeographyTrivia: React.FC<GeographyTriviaProps> = ({
                   ? 'bg-slate-50 hover:bg-slate-100 border-slate-200 text-slate-900'
                   : 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-slate-100';
 
-                if (answered) {
+                if (isEliminated && !answered) {
+                  btnClass = 'opacity-30 line-through border-slate-800 bg-slate-900/30 text-slate-500 cursor-not-allowed';
+                } else if (answered) {
                   if (isCorrectOpt) {
                     btnClass = 'bg-emerald-500/20 border-emerald-500 text-emerald-400';
                   } else if (isPickedWrong) {
@@ -201,7 +288,7 @@ export const GeographyTrivia: React.FC<GeographyTriviaProps> = ({
                     key={optIdx}
                     type="button"
                     data-testid={`geo-option-${optIdx}`}
-                    disabled={answered}
+                    disabled={answered || isEliminated}
                     onClick={() => handleSelectOption(optIdx)}
                     className={`p-4 rounded-2xl border text-start font-bold text-sm flex items-center justify-between gap-2 transition ${btnClass}`}
                   >
@@ -226,7 +313,7 @@ export const GeographyTrivia: React.FC<GeographyTriviaProps> = ({
                   {index + 1 >= questions.length
                     ? isAr
                       ? 'عرض النتيجة'
-                      : 'Finish Quiz'
+                      : 'Finish Stage'
                     : isAr
                     ? 'السؤال التالي'
                     : 'Next Question'}
@@ -238,25 +325,45 @@ export const GeographyTrivia: React.FC<GeographyTriviaProps> = ({
 
         {phase === 'gameover' && (
           <div className="py-10 text-center flex flex-col items-center">
-            <Trophy className="w-12 h-12 text-amber-400 mb-3" />
+            <Trophy className={`w-12 h-12 mb-3 ${stageWon ? 'text-emerald-400' : 'text-rose-400'}`} />
             <h3 className="text-2xl font-black mb-1">
-              {isAr ? 'اكتمل التحدي الجغرافي!' : 'Atlas Round Complete!'}
+              {stageWon
+                ? isAr
+                  ? `اجتزت المرحلة ${currentLevel}! (+${stageReward} نقطة)`
+                  : `Stage ${currentLevel} Cleared! (+${stageReward} pts)`
+                : isAr
+                ? 'لم يتحقق شرط الاجتياز'
+                : 'Stage Incomplete'}
             </h3>
             <p className={`text-sm mb-5 ${isLight ? 'text-slate-600' : 'text-slate-300'}`} dir="ltr">
-              {score} pts · {correctCount} / {questions.length} {isAr ? 'إجابات صحيحة' : 'correct'}
+              {correctCount} / {questions.length} {isAr ? `صحيح (المطلوب ${requiredCorrect})` : `correct (needed ${requiredCorrect})`}
             </p>
-            <button
-              type="button"
-              data-start="true"
-              onClick={startQuiz}
-              className="px-6 py-3 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-sm inline-flex items-center gap-2 transition"
-            >
-              <RotateCcw className="w-4 h-4" />
-              <span>{isAr ? 'جولة جديدة' : 'Play Again'}</span>
-            </button>
+            <div className="flex flex-wrap items-center justify-center gap-3">
+              {stageWon && currentLevel < MAX_GAME_LEVEL && onSelectStage && (
+                <button
+                  type="button"
+                  data-testid="next-stage-btn"
+                  onClick={() => onSelectStage(currentLevel + 1)}
+                  className="px-6 py-3 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-sm inline-flex items-center gap-2 transition"
+                >
+                  <span>{isAr ? `المرحلة ${currentLevel + 1}` : `Next Stage (${currentLevel + 1})`}</span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              )}
+              <button
+                type="button"
+                data-start="true"
+                onClick={startQuiz}
+                className="px-6 py-3 rounded-2xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-sm inline-flex items-center gap-2 transition"
+              >
+                <RotateCcw className="w-4 h-4" />
+                <span>{isAr ? 'أعد المرحلة' : 'Replay Stage'}</span>
+              </button>
+            </div>
           </div>
         )}
       </div>
     </div>
   );
 };
+

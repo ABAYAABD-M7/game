@@ -7,9 +7,15 @@ import {
   calculateTypingWpm,
 } from '../utils/typingWords';
 import { sfx } from '../utils/audio';
-import { Keyboard, Play, RotateCcw, Trophy, Heart } from 'lucide-react';
+import { DIFFICULTY_CONFIGS, GamePowerUpProps } from '../utils/storeAndDifficulty';
+import {
+  MAX_GAME_LEVEL,
+  calculateStageRewardPoints,
+  getStageDifficultyParams,
+} from '../utils/stageProgression';
+import { Keyboard, Play, RotateCcw, Trophy, Heart, ArrowRight } from 'lucide-react';
 
-interface TypingBlitzProps {
+interface TypingBlitzProps extends GamePowerUpProps {
   lang: Language;
   theme?: string;
   bestScore: number;
@@ -29,12 +35,26 @@ export const TypingBlitz: React.FC<TypingBlitzProps> = ({
   theme,
   bestScore,
   onRecordScore,
+  difficulty = 'medium',
+  scoreMultiplier = 1,
+  isTimeFrozen = false,
+  hintTick = 0,
+  skipTick = 0,
+  extraTimeTick = 0,
+  currentLevel = 1,
+  onSelectStage,
 }) => {
   const isAr = lang === 'ar';
   const isLight = theme === 'light';
+  const diffCfg = DIFFICULTY_CONFIGS[difficulty];
+  const stageParams = getStageDifficultyParams(currentLevel);
+  const stageReward = calculateStageRewardPoints(currentLevel, scoreMultiplier);
+  const targetWordsGoal = Math.min(18, 3 + Math.floor((currentLevel - 1) / 3));
+  const baseSpeed = (7.2 + stageParams.progressT * 7.5) * diffCfg.speedMultiplier;
 
   const [wordLang, setWordLang] = useState<'en' | 'ar'>(lang);
   const [phase, setPhase] = useState<'title' | 'playing' | 'gameover'>('title');
+  const [stageWon, setStageWon] = useState(false);
   const [typed, setTyped] = useState('');
   const [score, setScore] = useState(0);
   const [lives, setLives] = useState(3);
@@ -50,15 +70,27 @@ export const TypingBlitz: React.FC<TypingBlitzProps> = ({
   const totalKeysRef = useRef(0);
   const correctKeysRef = useRef(0);
   const nextIdRef = useRef(1);
-  const scoreRef = useRef(0);
   const livesRef = useRef(3);
+  const clearedRef = useRef(0);
   const reportedRef = useRef(false);
 
-  const pickWord = (currentCleared: number): string => {
+  const pickWord = (): string => {
     const bank = wordLang === 'ar' ? TYPING_WORDS_AR : TYPING_WORDS_EN;
-    const maxTier = currentCleared >= 14 ? 3 : currentCleared >= 6 ? 2 : 1;
+    const maxTier = currentLevel >= 26 ? 3 : currentLevel >= 12 ? 2 : 1;
     const pool = bank.filter((w) => w.tier <= maxTier);
     return pool[Math.floor(Math.random() * pool.length)].text;
+  };
+
+  const finishStage = (won: boolean) => {
+    setStageWon(won);
+    setPhase('gameover');
+    setActiveWords([]);
+    if (!reportedRef.current) {
+      reportedRef.current = true;
+      const earned = won ? stageReward : 0;
+      setScore(earned);
+      onRecordScore(earned, won);
+    }
   };
 
   const startGame = () => {
@@ -68,10 +100,11 @@ export const TypingBlitz: React.FC<TypingBlitzProps> = ({
     totalKeysRef.current = 0;
     correctKeysRef.current = 0;
     nextIdRef.current = 1;
-    scoreRef.current = 0;
     livesRef.current = 3;
+    clearedRef.current = 0;
     reportedRef.current = false;
 
+    setStageWon(false);
     setTyped('');
     setScore(0);
     setLives(3);
@@ -82,17 +115,17 @@ export const TypingBlitz: React.FC<TypingBlitzProps> = ({
     setActiveWords([
       {
         id: nextIdRef.current++,
-        text: pickWord(0),
+        text: pickWord(),
         xPct: 4,
         lane: 0,
-        speed: 9.5,
+        speed: baseSpeed + 0.8,
       },
       {
         id: nextIdRef.current++,
-        text: pickWord(0),
+        text: pickWord(),
         xPct: 18,
         lane: 1,
-        speed: 8.5,
+        speed: baseSpeed,
       },
     ]);
     setPhase('playing');
@@ -100,14 +133,69 @@ export const TypingBlitz: React.FC<TypingBlitzProps> = ({
   };
 
   useEffect(() => {
+    clearedRef.current = 0;
+    reportedRef.current = false;
+    setStageWon(false);
+    setWordsCleared(0);
+    setScore(0);
+    setActiveWords([]);
+    setPhase('title');
+  }, [currentLevel]);
+
+  // Extra time restores +1 shield heart (max 4)
+  useEffect(() => {
+    if (extraTimeTick > 0 && phase === 'playing') {
+      livesRef.current = Math.min(4, livesRef.current + 1);
+      setLives(livesRef.current);
+    }
+  }, [extraTimeTick, phase]);
+
+  // Hint clears closest incoming word
+  useEffect(() => {
+    if (hintTick > 0 && phase === 'playing') {
+      setActiveWords((prev) => {
+        if (prev.length === 0) return prev;
+        const sorted = [...prev].sort((a, b) => b.xPct - a.xPct);
+        const target = sorted[0];
+        const nextCleared = clearedRef.current + 1;
+        clearedRef.current = nextCleared;
+        setWordsCleared(nextCleared);
+        if (nextCleared >= targetWordsGoal) {
+          finishStage(true);
+          return [];
+        }
+        return prev.filter((w) => w.id !== target.id);
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hintTick]);
+
+  // Skip clears all active words toward goal
+  useEffect(() => {
+    if (skipTick > 0 && phase === 'playing') {
+      setActiveWords((prev) => {
+        const nextCleared = clearedRef.current + Math.max(1, prev.length);
+        clearedRef.current = nextCleared;
+        setWordsCleared(nextCleared);
+        if (nextCleared >= targetWordsGoal) {
+          finishStage(true);
+        }
+        return [];
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [skipTick]);
+
+  useEffect(() => {
     if (phase !== 'playing') return;
 
     let lastTick = performance.now();
-    let spawnCooldown = 1.6;
+    let spawnCooldown = 1.5;
 
     const timer = window.setInterval(() => {
       const now = performance.now();
-      const dt = Math.min(0.1, (now - lastTick) / 1000);
+      const rawDt = Math.min(0.1, (now - lastTick) / 1000);
+      const dt = isTimeFrozen ? 0 : rawDt;
       lastTick = now;
       spawnCooldown -= dt;
 
@@ -133,26 +221,22 @@ export const TypingBlitz: React.FC<TypingBlitzProps> = ({
           setCombo(0);
 
           if (livesRef.current <= 0) {
-            setPhase('gameover');
-            if (!reportedRef.current) {
-              reportedRef.current = true;
-              onRecordScore(scoreRef.current, scoreRef.current >= 500);
-            }
+            finishStage(false);
             return [];
           }
         }
 
         if ((spawnCooldown <= 0 || moved.length === 0) && moved.length < 4) {
-          spawnCooldown = Math.max(1.1, 2.3 - wordsCleared * 0.04);
+          spawnCooldown = Math.max(0.95, 2.2 - stageParams.progressT * 0.9);
           const usedLanes = new Set(moved.map((m) => m.lane));
           const freeLanes = [0, 1, 2].filter((l) => !usedLanes.has(l));
           const lane = freeLanes.length > 0 ? freeLanes[Math.floor(Math.random() * freeLanes.length)] : Math.floor(Math.random() * 3);
           moved.push({
             id: nextIdRef.current++,
-            text: pickWord(wordsCleared),
+            text: pickWord(),
             xPct: 2,
             lane,
-            speed: 8.5 + Math.min(8, wordsCleared * 0.35) + Math.random() * 2.5,
+            speed: baseSpeed + Math.random() * 2.2,
           });
         }
 
@@ -161,7 +245,8 @@ export const TypingBlitz: React.FC<TypingBlitzProps> = ({
     }, 60);
 
     return () => window.clearInterval(timer);
-  }, [phase, wordsCleared, wordLang, onRecordScore]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, wordLang, isTimeFrozen, baseSpeed, stageReward]);
 
   const handleInputChange = (value: string) => {
     if (phase !== 'playing') return;
@@ -177,13 +262,17 @@ export const TypingBlitz: React.FC<TypingBlitzProps> = ({
       correctKeysRef.current++;
       correctCharsRef.current += matched.text.length;
       const nextCombo = combo + 1;
-      const pts = matched.text.length * 22 + Math.min(100, nextCombo * 12);
-      scoreRef.current += pts;
-      setScore(scoreRef.current);
+      const nextCleared = clearedRef.current + 1;
+      clearedRef.current = nextCleared;
+
       setCombo(nextCombo);
-      setWordsCleared((c) => c + 1);
+      setWordsCleared(nextCleared);
       setTyped('');
       setActiveWords((prev) => prev.filter((w) => w.id !== matched.id));
+
+      if (nextCleared >= targetWordsGoal) {
+        finishStage(true);
+      }
     } else {
       const hasPrefix = activeWords.some((w) =>
         w.text.toLowerCase().startsWith(cleaned.toLowerCase())
@@ -215,8 +304,8 @@ export const TypingBlitz: React.FC<TypingBlitzProps> = ({
               </h2>
               <p className={`text-xs ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
                 {isAr
-                  ? 'اكتب الكلمات المندفعة قبل اختراق جدار الحماية'
-                  : 'Type incoming neon data words before they breach the firewall'}
+                  ? `المرحلة ${currentLevel}/${MAX_GAME_LEVEL} · الهدف: ${targetWordsGoal} كلمة · المكافأة: +${stageReward} نقطة`
+                  : `Stage ${currentLevel}/${MAX_GAME_LEVEL} · Goal: ${targetWordsGoal} words · Reward: +${stageReward} pts`}
               </p>
             </div>
           </div>
@@ -243,10 +332,10 @@ export const TypingBlitz: React.FC<TypingBlitzProps> = ({
               </button>
             </div>
             <div className={`px-3 py-1.5 rounded-xl border text-xs font-bold tabular-nums ${isLight ? 'bg-slate-100 border-slate-200' : 'bg-slate-900 border-slate-800'}`}>
-              BEST: <span className="text-amber-400">{Math.max(bestScore, score)}</span>
+              WORDS: <span className="text-emerald-400">{wordsCleared}/{targetWordsGoal}</span>
             </div>
             <div className={`px-3 py-1.5 rounded-xl border text-xs font-bold tabular-nums ${isLight ? 'bg-slate-100 border-slate-200' : 'bg-slate-900 border-slate-800'}`}>
-              SCORE: <span className="text-cyan-400">{score}</span>
+              BEST: <span className="text-amber-400">{Math.max(bestScore, score)}</span>
             </div>
           </div>
         </div>
@@ -287,15 +376,14 @@ export const TypingBlitz: React.FC<TypingBlitzProps> = ({
             isLight ? 'bg-slate-100 border-slate-300' : 'bg-slate-900 border-slate-800'
           }`}
         >
-          {/* Breach Danger Line on Right */}
           <div className="absolute right-4 top-0 bottom-0 w-0.5 bg-rose-500/50" />
 
           {phase === 'title' && (
             <div className="absolute inset-0 flex flex-col items-center justify-center p-4 text-center z-10">
               <p className={`text-sm mb-4 max-w-md ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>
                 {isAr
-                  ? 'اختر لغة الكلمات (EN / AR) ثم اكتب الكلمات المتجهة نحو الخط الأحمر.'
-                  : 'Pick EN or AR word stream above and type words before they cross the red firewall line.'}
+                  ? `المرحلة ${currentLevel}: اكتب ${targetWordsGoal} كلمات قبل اختراق الجدار للفوز بـ +${stageReward} نقطة.`
+                  : `Stage ${currentLevel}: Type ${targetWordsGoal} words before firewall breach to earn +${stageReward} pts.`}
               </p>
               <button
                 type="button"
@@ -304,7 +392,7 @@ export const TypingBlitz: React.FC<TypingBlitzProps> = ({
                 className="px-6 py-3 rounded-2xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black text-sm inline-flex items-center gap-2 transition"
               >
                 <Play className="w-4 h-4 fill-slate-950" />
-                <span>{isAr ? 'ابدأ الطباعة' : 'Start Typing Blitz'}</span>
+                <span>{isAr ? `ابدأ المرحلة ${currentLevel}` : `Start Stage ${currentLevel}`}</span>
               </button>
             </div>
           )}
@@ -337,22 +425,41 @@ export const TypingBlitz: React.FC<TypingBlitzProps> = ({
 
           {phase === 'gameover' && (
             <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-950/90 text-white p-4 text-center z-10">
-              <Trophy className="w-10 h-10 text-amber-400 mb-2" />
+              <Trophy className={`w-10 h-10 mb-2 ${stageWon ? 'text-emerald-400' : 'text-rose-400'}`} />
               <h3 className="text-xl font-black mb-1">
-                {isAr ? 'اخترق الجدار!' : 'Firewall Breached!'}
+                {stageWon
+                  ? isAr
+                    ? `اكتملت المرحلة ${currentLevel}! (+${stageReward} نقطة)`
+                    : `Stage ${currentLevel} Cleared! (+${stageReward} pts)`
+                  : isAr
+                  ? 'اخترق الجدار!'
+                  : 'Firewall Breached!'}
               </h3>
               <p className="text-xs text-slate-300 mb-4">
-                {score} pts · {wordsCleared} words · {wpm} WPM · {accuracy}% acc
+                {wordsCleared}/{targetWordsGoal} words · {wpm} WPM · {accuracy}% acc
               </p>
-              <button
-                type="button"
-                data-start="true"
-                onClick={startGame}
-                className="px-6 py-2.5 rounded-2xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs inline-flex items-center gap-2 transition"
-              >
-                <RotateCcw className="w-4 h-4" />
-                <span>{isAr ? 'أعد المحاولة' : 'Play Again'}</span>
-              </button>
+              <div className="flex flex-wrap items-center justify-center gap-3">
+                {stageWon && currentLevel < MAX_GAME_LEVEL && onSelectStage && (
+                  <button
+                    type="button"
+                    data-testid="next-stage-btn"
+                    onClick={() => onSelectStage(currentLevel + 1)}
+                    className="px-5 py-2.5 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs inline-flex items-center gap-1.5 transition"
+                  >
+                    <span>{isAr ? `المرحلة ${currentLevel + 1}` : `Next Stage (${currentLevel + 1})`}</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-start="true"
+                  onClick={startGame}
+                  className="px-5 py-2.5 rounded-2xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs inline-flex items-center gap-2 transition"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>{isAr ? 'أعد المحاولة' : 'Replay Stage'}</span>
+                </button>
+              </div>
             </div>
           )}
         </div>

@@ -19,6 +19,19 @@ import {
   parseUpstreamGeminiError,
   validateChatPayload,
 } from './src/utils/aiValidation.ts';
+import {
+  FeedbackItem,
+  INITIAL_SEED_FEEDBACKS,
+  isOwnerAuthorized,
+  validateFeedbackPayload,
+} from './src/utils/feedback.ts';
+import {
+  derivePlayerId,
+  deriveSafeUidFromName,
+  normalizeRoomCode,
+  OnlineGameType,
+} from './src/utils/socialAndMultiplayer.ts';
+import { SocialMultiplayerHub } from './src/server/socialHub.ts';
 
 dotenv.config();
 
@@ -50,6 +63,257 @@ async function startServer() {
   // Health probe
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
+  });
+
+  // --- Custom Username & Secret Passcode Authentication ---
+  app.post('/api/auth/login', async (req, res) => {
+    try {
+      const emailInput = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+      const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+      const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+
+      if (!emailInput || !emailInput.includes('@')) {
+        return res.status(400).json({ error: 'Valid email address is required.' });
+      }
+      if (!username || username.length < 2) {
+        return res.status(400).json({ error: 'Username must be at least 2 characters.' });
+      }
+      if (!passcode || passcode.length < 4) {
+        return res.status(400).json({ error: 'Password must be at least 4 characters.' });
+      }
+
+      const uid = deriveSafeUidFromName(username);
+      const playerId = derivePlayerId(uid);
+      await getOrCreateUser(uid, emailInput, username);
+
+      res.json({
+        ok: true,
+        user: {
+          uid,
+          playerId,
+          email: emailInput,
+          displayName: username,
+          token: `token_${uid}_${Date.now()}`
+        }
+      });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Authentication failed.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // --- Authoritative Social, Friends, Private DMs & Online Playroom Hub ---
+  const socialHub = new SocialMultiplayerHub();
+
+  app.get('/api/social/player/:playerId', (req, res) => {
+    const found = socialHub.lookupPlayerById(req.params.playerId);
+    if (!found) {
+      return res.status(404).json({ error: 'Player ID not found.' });
+    }
+    res.json({ ok: true, player: found });
+  });
+
+  app.get('/api/social/rooms', (_req, res) => {
+    res.json({ ok: true, rooms: socialHub.listPublicRooms() });
+  });
+
+  // --- Real-time Player Management & Owner Moderation ---
+  app.get('/api/owner/players', (req, res) => {
+    const ownerPasscode = (req.headers['x-owner-passcode'] as string) || (req.query.passcode as string) || '';
+    const ownerEmail = (req.headers['x-owner-email'] as string) || (req.query.email as string) || '';
+    if (!isOwnerAuthorized({ email: ownerEmail, passcode: ownerPasscode })) {
+      return res.status(401).json({ error: 'Owner authorization required.' });
+    }
+    res.json({ ok: true, players: socialHub.getOnlinePlayers() });
+  });
+
+  app.post('/api/owner/player/action', (req, res) => {
+    const ownerPasscode = (req.headers['x-owner-passcode'] as string) || (req.body?.passcode as string) || '';
+    const ownerEmail = (req.headers['x-owner-email'] as string) || (req.body?.email as string) || '';
+    if (!isOwnerAuthorized({ email: ownerEmail, passcode: ownerPasscode })) {
+      return res.status(401).json({ error: 'Owner authorization required.' });
+    }
+
+    const { action, targetPlayerId } = req.body || {};
+    if (!targetPlayerId) {
+      return res.status(400).json({ error: 'Target player ID is required.' });
+    }
+
+    let result: unknown = { ok: true };
+    if (action === 'ban') {
+      result = socialHub.banPlayer(targetPlayerId, true);
+    } else if (action === 'unban') {
+      result = socialHub.banPlayer(targetPlayerId, false);
+    } else if (action === 'mute') {
+      result = socialHub.mutePlayer(targetPlayerId, true);
+    } else if (action === 'unmute') {
+      result = socialHub.mutePlayer(targetPlayerId, false);
+    } else if (action === 'timeout') {
+      result = socialHub.timeoutPlayer(targetPlayerId, Number(req.body?.minutes || 5));
+    } else if (action === 'grant_currency') {
+      result = socialHub.grantPlayerCurrency(targetPlayerId, Number(req.body?.amount || 10000));
+    } else if (action === 'grant_level') {
+      result = socialHub.grantPlayerLevel(targetPlayerId, Number(req.body?.level || 100));
+    } else if (action === 'kick') {
+      socialHub.setPlayerOnline(targetPlayerId, false);
+      result = { ok: true, kicked: true };
+    }
+
+    res.json({ ok: true, action, targetPlayerId, result });
+  });
+
+  // Server-side audit logs store
+  const serverAuditLogs: any[] = [];
+  app.get('/api/owner/audit-logs', (_req, res) => {
+    res.json({ ok: true, logs: serverAuditLogs });
+  });
+
+  app.post('/api/owner/audit-logs', (req, res) => {
+    if (req.body?.action) {
+      serverAuditLogs.unshift(req.body);
+      if (serverAuditLogs.length > 200) serverAuditLogs.splice(200);
+    }
+    res.json({ ok: true });
+  });
+
+  // --- In-Memory Feedback & Ratings Storage ---
+  const feedbackStore: FeedbackItem[] = [...INITIAL_SEED_FEEDBACKS];
+
+  // 1. Submit Feedback (Public for all players & visitors)
+  app.post('/api/feedback', (req, res) => {
+    try {
+      const validation = validateFeedbackPayload(req.body);
+      if (!validation.valid) {
+        return res.status(400).json({ error: validation.error });
+      }
+
+      const id = `fb_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+      const newFeedback: FeedbackItem = {
+        id,
+        authorName: String(req.body.authorName).trim(),
+        email: typeof req.body.email === 'string' ? req.body.email.trim() : undefined,
+        rating: Number(req.body.rating),
+        category: req.body.category,
+        message: String(req.body.message).trim(),
+        status: 'new',
+        createdAt: new Date().toISOString(),
+      };
+
+      feedbackStore.unshift(newFeedback);
+      res.status(201).json({ ok: true, feedback: newFeedback });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Failed to submit feedback.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // 2. View Feedbacks (Owner Dashboard Only)
+  app.get('/api/feedback', (req, res) => {
+    try {
+      const ownerPasscode =
+        (req.headers['x-owner-passcode'] as string) ||
+        (req.query.passcode as string) ||
+        '';
+      const ownerEmail =
+        (req.headers['x-owner-email'] as string) ||
+        (req.query.email as string) ||
+        '';
+      const ownerUsername =
+        (req.headers['x-owner-username'] as string) ||
+        (req.query.username as string) ||
+        '';
+
+      const isAuthorized = isOwnerAuthorized({
+        email: ownerEmail,
+        passcode: ownerPasscode,
+        username: ownerUsername,
+      });
+
+      if (!isAuthorized) {
+        return res.status(401).json({
+          error: 'Unauthorized: Owner access required to view user feedbacks.',
+        });
+      }
+
+      res.json({
+        ok: true,
+        feedbacks: feedbackStore,
+      });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Failed to retrieve feedbacks.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // 3. Update Feedback Status (Owner Only)
+  app.patch('/api/feedback/:id', (req, res) => {
+    try {
+      const ownerPasscode =
+        (req.headers['x-owner-passcode'] as string) ||
+        (req.query.passcode as string) ||
+        '';
+      const ownerEmail =
+        (req.headers['x-owner-email'] as string) ||
+        (req.query.email as string) ||
+        '';
+      const ownerUsername =
+        (req.headers['x-owner-username'] as string) ||
+        (req.query.username as string) ||
+        '';
+
+      if (!isOwnerAuthorized({ email: ownerEmail, passcode: ownerPasscode, username: ownerUsername })) {
+        return res.status(401).json({ error: 'Unauthorized: Owner access required.' });
+      }
+
+      const id = req.params.id;
+      const target = feedbackStore.find((f) => f.id === id);
+      if (!target) {
+        return res.status(404).json({ error: 'Feedback not found.' });
+      }
+
+      if (['new', 'reviewed', 'starred'].includes(req.body?.status)) {
+        target.status = req.body.status;
+      }
+
+      res.json({ ok: true, feedback: target });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Failed to update feedback.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // 4. Delete Feedback (Owner Only)
+  app.delete('/api/feedback/:id', (req, res) => {
+    try {
+      const ownerPasscode =
+        (req.headers['x-owner-passcode'] as string) ||
+        (req.query.passcode as string) ||
+        '';
+      const ownerEmail =
+        (req.headers['x-owner-email'] as string) ||
+        (req.query.email as string) ||
+        '';
+      const ownerUsername =
+        (req.headers['x-owner-username'] as string) ||
+        (req.query.username as string) ||
+        '';
+
+      if (!isOwnerAuthorized({ email: ownerEmail, passcode: ownerPasscode, username: ownerUsername })) {
+        return res.status(401).json({ error: 'Unauthorized: Owner access required.' });
+      }
+
+      const id = req.params.id;
+      const index = feedbackStore.findIndex((f) => f.id === id);
+      if (index === -1) {
+        return res.status(404).json({ error: 'Feedback not found.' });
+      }
+
+      feedbackStore.splice(index, 1);
+      res.json({ ok: true });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Failed to delete feedback.';
+      res.status(500).json({ error: msg });
+    }
   });
 
   // --- Cloud SQL User & Game Persistence Routes ---
@@ -508,8 +772,358 @@ async function startServer() {
 
   const httpServer = http.createServer(app);
 
-  // --- Live Voice Conversations WebSocket Bridge (gemini-3.8-live) ---
+  // --- Live Voice Conversations WebSocket Bridge (gemini-3.8-live) & Social Multiplayer Hub (/ws/social) ---
   const wss = new WebSocketServer({ noServer: true });
+  const socialWss = new WebSocketServer({ noServer: true });
+
+  const socketToPlayerId = new Map<WebSocket, string>();
+  const playerSockets = new Map<string, Set<WebSocket>>();
+  const socketRoomCode = new Map<WebSocket, string>();
+
+  const sendJson = (ws: WebSocket, payload: unknown) => {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+    }
+  };
+
+  const broadcastAllSocial = (payload: unknown) => {
+    const serialized = JSON.stringify(payload);
+    for (const client of socialWss.clients) {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(serialized);
+      }
+    }
+  };
+
+  const sendToPlayer = (playerId: string, payload: unknown) => {
+    const sockets = playerSockets.get(playerId);
+    if (!sockets) return;
+    const serialized = JSON.stringify(payload);
+    for (const s of sockets) {
+      if (s.readyState === WebSocket.OPEN) {
+        s.send(serialized);
+      }
+    }
+  };
+
+  const broadcastToRoom = (roomCode: string, payload: unknown) => {
+    const room = socialHub.getRoom(roomCode);
+    if (!room) return;
+    const serialized = JSON.stringify(payload);
+    const seen = new Set<WebSocket>();
+    for (const p of room.participants) {
+      const sockets = playerSockets.get(p.playerId);
+      if (!sockets) continue;
+      for (const s of sockets) {
+        if (!seen.has(s) && s.readyState === WebSocket.OPEN) {
+          seen.add(s);
+          s.send(serialized);
+        }
+      }
+    }
+  };
+
+  const sendFriendsUpdate = (playerId: string) => {
+    sendToPlayer(playerId, {
+      type: 'friends:state',
+      ...socialHub.getFriendsStateForPlayer(playerId),
+    });
+  };
+
+  socialWss.on('connection', (ws: WebSocket) => {
+    ws.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString()) as {
+          type?: string;
+          [key: string]: unknown;
+        };
+        const type = msg.type;
+        if (!type) return;
+
+        if (type === 'social:register') {
+          const prevPid = socketToPlayerId.get(ws);
+          const profile = socialHub.registerPlayer({
+            playerId: typeof msg.playerId === 'string' ? msg.playerId : undefined,
+            uid: typeof msg.uid === 'string' ? msg.uid : 'guest',
+            displayName: typeof msg.displayName === 'string' ? msg.displayName : 'Player',
+            level: Number(msg.level || 1),
+            avatarPhotoId: typeof msg.avatarPhotoId === 'string' ? msg.avatarPhotoId : undefined,
+          });
+
+          if (prevPid && prevPid !== profile.playerId) {
+            playerSockets.get(prevPid)?.delete(ws);
+            if (playerSockets.get(prevPid)?.size === 0) {
+              socialHub.setPlayerOnline(prevPid, false);
+            }
+          }
+
+          socketToPlayerId.set(ws, profile.playerId);
+          if (!playerSockets.has(profile.playerId)) {
+            playerSockets.set(profile.playerId, new Set());
+          }
+          playerSockets.get(profile.playerId)!.add(ws);
+
+          sendJson(ws, {
+            type: 'social:welcome',
+            player: profile,
+            generalChat: socialHub.getGeneralChatHistory(),
+            publicRooms: socialHub.listPublicRooms(),
+            friendsState: socialHub.getFriendsStateForPlayer(profile.playerId),
+          });
+          broadcastAllSocial({ type: 'rooms:public_list', rooms: socialHub.listPublicRooms() });
+          return;
+        }
+
+        const myPlayerId = socketToPlayerId.get(ws);
+        if (!myPlayerId) {
+          sendJson(ws, { type: 'social:error', error: 'Register your player first.' });
+          return;
+        }
+
+        if (type === 'chat:general:send') {
+          const res = socialHub.postGeneralChat(myPlayerId, String(msg.text || ''));
+          if (!res.ok) {
+            sendJson(ws, { type: 'social:error', error: res.error });
+            return;
+          }
+          broadcastAllSocial({ type: 'chat:general:new', message: res.message });
+          return;
+        }
+
+        if (type === 'friend:lookup') {
+          const found = socialHub.lookupPlayerById(String(msg.targetPlayerId || ''));
+          sendJson(ws, { type: 'friend:lookup_result', player: found });
+          return;
+        }
+
+        if (type === 'friend:request') {
+          const res = socialHub.sendFriendRequest(myPlayerId, String(msg.targetPlayerId || ''));
+          if (!res.ok) {
+            sendJson(ws, { type: 'social:error', error: res.error });
+            return;
+          }
+          sendFriendsUpdate(res.request.fromPlayerId);
+          sendFriendsUpdate(res.request.toPlayerId);
+          sendJson(ws, {
+            type: 'social:notice',
+            message: res.autoAccepted
+              ? `You are now friends with ${res.request.toName}!`
+              : `Friend request sent to ${res.request.toName} (${res.request.toPlayerId}).`,
+          });
+          return;
+        }
+
+        if (type === 'friend:respond') {
+          const action = msg.action === 'accepted' ? 'accepted' : 'declined';
+          const res = socialHub.respondFriendRequest(myPlayerId, String(msg.requestId || ''), action);
+          if (!res.ok) {
+            sendJson(ws, { type: 'social:error', error: res.error });
+            return;
+          }
+          sendFriendsUpdate(res.request.fromPlayerId);
+          sendFriendsUpdate(res.request.toPlayerId);
+          return;
+        }
+
+        if (type === 'dm:history') {
+          const friendPid = String(msg.friendPlayerId || '');
+          const messages = socialHub.getDirectMessages(myPlayerId, friendPid);
+          sendJson(ws, { type: 'dm:history', friendPlayerId: friendPid, messages });
+          return;
+        }
+
+        if (type === 'dm:send') {
+          const friendPid = String(msg.friendPlayerId || '');
+          const res = socialHub.sendDirectMessage(myPlayerId, friendPid, String(msg.text || ''));
+          if (!res.ok) {
+            sendJson(ws, { type: 'social:error', error: res.error });
+            return;
+          }
+          sendToPlayer(myPlayerId, {
+            type: 'dm:new',
+            peerPlayerId: friendPid,
+            message: res.message,
+          });
+          sendToPlayer(friendPid, {
+            type: 'dm:new',
+            peerPlayerId: myPlayerId,
+            message: res.message,
+          });
+          return;
+        }
+
+        if (type === 'room:create') {
+          const prevCode = socketRoomCode.get(ws);
+          if (prevCode) {
+            const left = socialHub.leaveRoom(myPlayerId, prevCode);
+            socketRoomCode.delete(ws);
+            if (left) broadcastToRoom(prevCode, { type: 'room:state', room: left });
+          }
+
+          const res = socialHub.createRoom(myPlayerId, {
+            gameType: (msg.gameType as OnlineGameType) || 'xo',
+            isPrivate: Boolean(msg.isPrivate),
+            roomCode: typeof msg.roomCode === 'string' ? msg.roomCode : undefined,
+          });
+          if (!res.ok) {
+            sendJson(ws, { type: 'social:error', error: res.error });
+            return;
+          }
+          socketRoomCode.set(ws, res.room.roomCode);
+          sendJson(ws, { type: 'room:state', room: res.room });
+          broadcastAllSocial({ type: 'rooms:public_list', rooms: socialHub.listPublicRooms() });
+          return;
+        }
+
+        if (type === 'room:join') {
+          const targetCode = normalizeRoomCode(String(msg.roomCode || ''));
+          const prevCode = socketRoomCode.get(ws);
+          if (prevCode && prevCode !== targetCode) {
+            const left = socialHub.leaveRoom(myPlayerId, prevCode);
+            socketRoomCode.delete(ws);
+            if (left) broadcastToRoom(prevCode, { type: 'room:state', room: left });
+          }
+
+          const res = socialHub.joinRoom(myPlayerId, targetCode);
+          if (!res.ok) {
+            sendJson(ws, { type: 'social:error', error: res.error });
+            return;
+          }
+          socketRoomCode.set(ws, res.room.roomCode);
+          broadcastToRoom(res.room.roomCode, { type: 'room:state', room: res.room });
+          broadcastAllSocial({ type: 'rooms:public_list', rooms: socialHub.listPublicRooms() });
+          return;
+        }
+
+        if (type === 'room:leave') {
+          const code = normalizeRoomCode(String(msg.roomCode || socketRoomCode.get(ws) || ''));
+          if (code) {
+            const updated = socialHub.leaveRoom(myPlayerId, code);
+            socketRoomCode.delete(ws);
+            sendJson(ws, { type: 'room:left', roomCode: code });
+            if (updated) {
+              broadcastToRoom(code, { type: 'room:state', room: updated });
+            }
+            broadcastAllSocial({ type: 'rooms:public_list', rooms: socialHub.listPublicRooms() });
+          }
+          return;
+        }
+
+        if (type === 'room:move') {
+          const code = String(msg.roomCode || socketRoomCode.get(ws) || '');
+          const res = socialHub.submitRoomMove(myPlayerId, code, {
+            kind: msg.kind as 'xo_move' | 'trivia_answer' | 'word_guess',
+            cellIndex: typeof msg.cellIndex === 'number' ? msg.cellIndex : undefined,
+            optionIndex: typeof msg.optionIndex === 'number' ? msg.optionIndex : undefined,
+            guess: typeof msg.guess === 'string' ? msg.guess : undefined,
+          });
+          if (!res.ok) {
+            sendJson(ws, { type: 'social:error', error: res.error });
+            return;
+          }
+          broadcastToRoom(res.room.roomCode, { type: 'room:state', room: res.room });
+          return;
+        }
+
+        if (type === 'room:reset') {
+          const code = String(msg.roomCode || socketRoomCode.get(ws) || '');
+          const nextGame =
+            typeof msg.gameType === 'string' ? (msg.gameType as OnlineGameType) : undefined;
+          const res = socialHub.resetRoomMatch(myPlayerId, code, nextGame);
+          if (!res.ok) {
+            sendJson(ws, { type: 'social:error', error: res.error });
+            return;
+          }
+          broadcastToRoom(res.room.roomCode, { type: 'room:state', room: res.room });
+          return;
+        }
+
+        if (type === 'room:chat:send') {
+          const code = String(msg.roomCode || socketRoomCode.get(ws) || '');
+          const res = socialHub.sendRoomChat(myPlayerId, code, String(msg.text || ''));
+          if (!res.ok) {
+            sendJson(ws, { type: 'social:error', error: res.error });
+            return;
+          }
+          broadcastToRoom(res.room.roomCode, { type: 'room:chat:new', roomCode: res.room.roomCode, message: res.message });
+          return;
+        }
+
+        if (type === 'room:voice_state') {
+          const code = String(msg.roomCode || socketRoomCode.get(ws) || '');
+          const updated = socialHub.updateParticipantVoiceState(myPlayerId, code, {
+            micMuted: typeof msg.micMuted === 'boolean' ? msg.micMuted : undefined,
+            speaking: typeof msg.speaking === 'boolean' ? msg.speaking : undefined,
+          });
+          if (updated) {
+            broadcastToRoom(updated.roomCode, { type: 'room:state', room: updated });
+          }
+          return;
+        }
+
+        if (type === 'room:invite_friend') {
+          const friendPid = String(msg.friendPlayerId || '');
+          const roomCode = normalizeRoomCode(String(msg.roomCode || socketRoomCode.get(ws) || ''));
+          const sender = socialHub.lookupPlayerById(myPlayerId);
+          if (sender && roomCode) {
+            sendToPlayer(friendPid, {
+              type: 'room:invite',
+              fromPlayer: sender,
+              roomCode,
+            });
+          }
+          return;
+        }
+
+        if (type === 'rtc:signal') {
+          const targetPid = String(msg.targetPlayerId || '');
+          const roomCode = normalizeRoomCode(String(msg.roomCode || socketRoomCode.get(ws) || ''));
+          const room = socialHub.getRoom(roomCode);
+          if (!room) return;
+          const bothInRoom =
+            room.participants.some((p) => p.playerId === myPlayerId) &&
+            room.participants.some((p) => p.playerId === targetPid);
+          if (!bothInRoom) return;
+
+          sendToPlayer(targetPid, {
+            type: 'rtc:signal',
+            roomCode: room.roomCode,
+            fromPlayerId: myPlayerId,
+            signalType: msg.signalType,
+            data: msg.data,
+          });
+          return;
+        }
+      } catch {
+        // ignore malformed social frames
+      }
+    });
+
+    ws.on('close', () => {
+      const pid = socketToPlayerId.get(ws);
+      const code = socketRoomCode.get(ws);
+      socketToPlayerId.delete(ws);
+      socketRoomCode.delete(ws);
+
+      if (pid) {
+        const set = playerSockets.get(pid);
+        if (set) {
+          set.delete(ws);
+          if (set.size === 0) {
+            playerSockets.delete(pid);
+            socialHub.setPlayerOnline(pid, false);
+          }
+        }
+        if (code) {
+          const updated = socialHub.leaveRoom(pid, code);
+          if (updated) {
+            broadcastToRoom(code, { type: 'room:state', room: updated });
+          }
+          broadcastAllSocial({ type: 'rooms:public_list', rooms: socialHub.listPublicRooms() });
+        }
+      }
+    });
+  });
 
   httpServer.on('upgrade', (req, socket, head) => {
     try {
@@ -518,6 +1132,12 @@ async function startServer() {
         wss.handleUpgrade(req, socket, head, (ws) => {
           wss.emit('connection', ws, reqUrl);
         });
+      } else if (reqUrl.pathname === '/ws/social') {
+        socialWss.handleUpgrade(req, socket, head, (ws) => {
+          socialWss.emit('connection', ws, reqUrl);
+        });
+      } else {
+        socket.destroy();
       }
     } catch {
       socket.destroy();

@@ -2,11 +2,17 @@ import React, { useState, useEffect } from 'react';
 import { Language, translations } from '../locales/translations';
 import { sfx } from '../utils/audio';
 import { updateMissionProgress } from '../utils/missions';
-import { RotateCcw, Bot, Users, Trophy, Sparkles, Clock } from 'lucide-react';
+import { GamePowerUpProps } from '../utils/storeAndDifficulty';
+import {
+  MAX_GAME_LEVEL,
+  calculateStageRewardPoints,
+} from '../utils/stageProgression';
+import { RotateCcw, Bot, Users, Trophy, Sparkles, Clock, ArrowRight, Wifi } from 'lucide-react';
 
-interface TicTacToeProps {
+interface TicTacToeProps extends GamePowerUpProps {
   lang: Language;
-  onGameWin?: (winner: 'X' | 'O' | 'draw') => void;
+  onGameWin?: (winner: 'X' | 'O' | 'draw', stageScore?: number) => void;
+  onOpenOnlineRoom?: () => void;
   theme?: string;
   currentUser?: string | null;
   onToast?: (toast: {
@@ -24,23 +30,51 @@ type Player = 'X' | 'O' | null;
 export const TicTacToe: React.FC<TicTacToeProps> = ({
   lang,
   onGameWin,
+  onOpenOnlineRoom,
   theme,
   currentUser,
   onToast,
   onShake,
+  difficulty: portalDifficulty = 'medium',
+  scoreMultiplier = 1,
+  isTimeFrozen = false,
+  hintTick = 0,
+  skipTick = 0,
+  extraTimeTick = 0,
+  currentLevel = 1,
+  onSelectStage,
 }) => {
   const t = translations[lang];
+  const isAr = lang === 'ar';
+  const stageReward = calculateStageRewardPoints(currentLevel, scoreMultiplier);
 
   const [board, setBoard] = useState<Player[]>(Array(9).fill(null));
   const [isXNext, setIsXNext] = useState<boolean>(true);
   const [gameMode, setGameMode] = useState<'pvp' | 'pve'>('pve');
-  const [difficulty, setDifficulty] = useState<'easy' | 'medium' | 'hard'>('hard');
+  const [difficulty, setDifficulty] = useState<'easy' | 'medium' | 'hard'>(
+    portalDifficulty === 'challenging' ? 'hard' : portalDifficulty
+  );
   const [scores, setScores] = useState({ X: 0, O: 0, draws: 0 });
   const [winningLine, setWinningLine] = useState<number[] | null>(null);
   const [winner, setWinner] = useState<Player | 'draw' | null>(null);
   const [isAiThinking, setIsAiThinking] = useState(false);
-  const [aiCountdown, setAiCountdown] = useState<number>(5);
+  const [aiCountdown, setAiCountdown] = useState<number>(3);
   const [isShaking, setIsShaking] = useState(false);
+  const [hintCell, setHintCell] = useState<number | null>(null);
+
+  useEffect(() => {
+    const mapped = portalDifficulty === 'challenging' ? 'hard' : portalDifficulty;
+    setDifficulty(mapped);
+  }, [portalDifficulty]);
+
+  useEffect(() => {
+    setBoard(Array(9).fill(null));
+    setIsXNext(true);
+    setWinner(null);
+    setWinningLine(null);
+    setHintCell(null);
+    setIsAiThinking(false);
+  }, [currentLevel]);
 
   const triggerShakeEffect = () => {
     setIsShaking(true);
@@ -49,9 +83,9 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
   };
 
   const winningCombinations = [
-    [0, 1, 2], [3, 4, 5], [6, 7, 8], // rows
-    [0, 3, 6], [1, 4, 7], [2, 5, 8], // cols
-    [0, 4, 8], [2, 4, 6]            // diagonals
+    [0, 1, 2], [3, 4, 5], [6, 7, 8],
+    [0, 3, 6], [1, 4, 7], [2, 5, 8],
+    [0, 4, 8], [2, 4, 6]
   ];
 
   const checkWinner = (currentBoard: Player[]) => {
@@ -61,7 +95,7 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
         return { winner: currentBoard[a], line: combo };
       }
     }
-    if (currentBoard.every(cell => cell !== null)) {
+    if (currentBoard.every((cell) => cell !== null)) {
       return { winner: 'draw' as const, line: null };
     }
     return null;
@@ -99,16 +133,17 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
   };
 
   const getBestMove = (currentBoard: Player[]): number => {
-    if (difficulty === 'easy') {
-      const emptyIndices = currentBoard.map((val, idx) => val === null ? idx : null).filter(val => val !== null) as number[];
-      return emptyIndices[Math.floor(Math.random() * emptyIndices.length)];
-    }
+    const emptyIndices = currentBoard
+      .map((val, idx) => (val === null ? idx : null))
+      .filter((val) => val !== null) as number[];
+    if (emptyIndices.length === 0) return -1;
 
-    if (difficulty === 'medium') {
-      if (Math.random() > 0.5) {
-        const emptyIndices = currentBoard.map((val, idx) => val === null ? idx : null).filter(val => val !== null) as number[];
-        return emptyIndices[Math.floor(Math.random() * emptyIndices.length)];
-      }
+    const baseOptChance = Math.min(0.9, 0.14 + (currentLevel - 1) * 0.0155);
+    const diffFactor = difficulty === 'easy' ? 0.72 : difficulty === 'hard' ? 1.08 : 1.0;
+    const optimalChance = Math.min(0.93, baseOptChance * diffFactor);
+
+    if (Math.random() > optimalChance) {
+      return emptyIndices[Math.floor(Math.random() * emptyIndices.length)];
     }
 
     let bestVal = -Infinity;
@@ -127,13 +162,51 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
     return bestMove;
   };
 
+  // Smart Hint: highlight optimal cell for X
   useEffect(() => {
-    if (gameMode === 'pve' && !isXNext && !winner) {
+    if (hintTick > 0 && !winner && isXNext) {
+      let bestVal = Infinity;
+      let bestMove = -1;
+      const copy = [...board];
+      for (let i = 0; i < copy.length; i++) {
+        if (copy[i] === null) {
+          copy[i] = 'X';
+          const score = minimax(copy, 0, true);
+          copy[i] = null;
+          if (score < bestVal) {
+            bestVal = score;
+            bestMove = i;
+          }
+        }
+      }
+      if (bestMove !== -1) setHintCell(bestMove);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hintTick]);
+
+  // Skip AI Turn power-up
+  useEffect(() => {
+    if (skipTick > 0 && gameMode === 'pve' && !isXNext && !winner) {
+      setIsAiThinking(false);
+      setIsXNext(true);
+    }
+  }, [skipTick, gameMode, isXNext, winner]);
+
+  // Extra time / freeze extends AI thinking pause
+  useEffect(() => {
+    if (extraTimeTick > 0 && isAiThinking) {
+      setAiCountdown((c) => c + 15);
+    }
+  }, [extraTimeTick, isAiThinking]);
+
+  useEffect(() => {
+    if (gameMode === 'pve' && !isXNext && !winner && !isTimeFrozen) {
+      const thinkSeconds = difficulty === 'easy' ? 1 : difficulty === 'medium' ? 2 : 3;
       setIsAiThinking(true);
-      setAiCountdown(5);
+      setAiCountdown(thinkSeconds);
 
       const interval = setInterval(() => {
-        setAiCountdown(prev => {
+        setAiCountdown((prev) => {
           if (prev <= 1) {
             clearInterval(interval);
             return 0;
@@ -142,7 +215,6 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
         });
       }, 1000);
 
-      // 5 seconds delay for AI move
       const timer = setTimeout(() => {
         const aiMove = getBestMove(board);
         if (aiMove !== -1 && board[aiMove] === null) {
@@ -156,10 +228,10 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
             setWinner(result.winner);
             setWinningLine(result.line);
             if (result.winner === 'O') {
-              sfx.playSuccess();
+              sfx.playError();
               triggerShakeEffect();
-              setScores(s => ({ ...s, O: s.O + 1 }));
-              if (onGameWin) onGameWin('O');
+              setScores((s) => ({ ...s, O: s.O + 1 }));
+              if (onGameWin) onGameWin('O', 0);
               if (onToast) {
                 onToast({
                   type: 'win',
@@ -171,22 +243,23 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
               }
             } else if (result.winner === 'draw') {
               sfx.playError();
-              setScores(s => ({ ...s, draws: s.draws + 1 }));
-              if (onGameWin) onGameWin('draw');
+              setScores((s) => ({ ...s, draws: s.draws + 1 }));
+              if (onGameWin) onGameWin('draw', 0);
             }
           } else {
             setIsXNext(true);
           }
         }
         setIsAiThinking(false);
-      }, 5000);
+      }, thinkSeconds * 1000);
 
       return () => {
         clearTimeout(timer);
         clearInterval(interval);
       };
     }
-  }, [isXNext, gameMode, winner]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isXNext, gameMode, winner, isTimeFrozen, difficulty, currentLevel]);
 
   const handleCellClick = (index: number) => {
     if (board[index] !== null || winner !== null) return;
@@ -196,6 +269,7 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
     const currentPlayer = isXNext ? 'X' : 'O';
     newBoard[index] = currentPlayer;
     setBoard(newBoard);
+    setHintCell(null);
     sfx.playClick();
 
     const result = checkWinner(newBoard);
@@ -205,23 +279,9 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
       if (result.winner === 'X' || result.winner === 'O') {
         sfx.playSuccess();
         triggerShakeEffect();
-        setScores(s => ({ ...s, [result.winner as 'X' | 'O']: s[result.winner as 'X' | 'O'] + 1 }));
-        if (onGameWin) onGameWin(result.winner as 'X' | 'O');
+        setScores((s) => ({ ...s, [result.winner as 'X' | 'O']: s[result.winner as 'X' | 'O'] + 1 }));
+        if (onGameWin) onGameWin(result.winner as 'X' | 'O', result.winner === 'X' ? stageReward : 0);
 
-        const winnerLabelEn = result.winner === 'X' ? 'Player X' : (gameMode === 'pve' ? 'Ilyas AI' : 'Player O');
-        const winnerLabelAr = result.winner === 'X' ? 'اللاعب X (أ)' : (gameMode === 'pve' ? 'ذكاء إلياس' : 'اللاعب O (ب)');
-
-        if (onToast) {
-          onToast({
-            type: 'win',
-            titleEn: `Round Won: ${winnerLabelEn}!`,
-            titleAr: `فوز بالجولة: ${winnerLabelAr}!`,
-            descEn: 'Great alignment strategy on the board!',
-            descAr: 'استراتيجية ممتازة وتنسيق رائع في شبكة إكس أو!',
-          });
-        }
-
-        // Daily mission update if player X won
         if (result.winner === 'X') {
           const { newlyCompletedMission } = updateMissionProgress(currentUser || null, 'win_xo', 1);
           if (newlyCompletedMission && onToast) {
@@ -236,8 +296,8 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
         }
       } else {
         sfx.playError();
-        setScores(s => ({ ...s, draws: s.draws + 1 }));
-        if (onGameWin) onGameWin('draw');
+        setScores((s) => ({ ...s, draws: s.draws + 1 }));
+        if (onGameWin) onGameWin('draw', 0);
       }
     } else {
       setIsXNext(!isXNext);
@@ -250,6 +310,7 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
     setIsXNext(true);
     setWinner(null);
     setWinningLine(null);
+    setHintCell(null);
     setIsAiThinking(false);
   };
 
@@ -264,7 +325,11 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
               <Sparkles className="w-7 h-7 text-orange-500" />
               <span>{t.games.tictactoe.title}</span>
             </h2>
-            <p className={`text-sm mt-1 ${theme === 'light' ? 'text-slate-500' : 'text-slate-400'}`}>{t.games.tictactoe.subtitle}</p>
+            <p className={`text-sm mt-1 ${theme === 'light' ? 'text-slate-500' : 'text-slate-400'}`}>
+              {isAr
+                ? `المرحلة ${currentLevel}/${MAX_GAME_LEVEL} · مكافأة الفوز: +${stageReward} نقطة`
+                : `Stage ${currentLevel}/${MAX_GAME_LEVEL} · Win Reward: +${stageReward} pts`}
+            </p>
           </div>
 
           <div className={`flex items-center gap-2 ${theme === 'light' ? 'bg-slate-100 border-slate-300' : 'bg-slate-950 border-slate-800'} p-1.5 rounded-2xl border`}>
@@ -290,13 +355,23 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
               <Users className="w-4 h-4" />
               <span>{t.xo.pvp}</span>
             </button>
+            {onOpenOnlineRoom && (
+              <button
+                type="button"
+                onClick={() => { sfx.playClick(); onOpenOnlineRoom(); }}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs sm:text-sm font-bold bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 transition"
+              >
+                <Wifi className="w-4 h-4" />
+                <span>{isAr ? 'أونلاين' : 'Online'}</span>
+              </button>
+            )}
           </div>
         </div>
 
         {gameMode === 'pve' && (
           <div className={`flex items-center justify-center gap-3 mb-8 ${theme === 'light' ? 'bg-slate-100 border-slate-300' : 'bg-slate-950/50 border-slate-800'} p-3 rounded-2xl border`}>
             <span className={`text-xs font-semibold ${theme === 'light' ? 'text-slate-600' : 'text-slate-400'}`}>{t.xo.difficulty}:</span>
-            {(['easy', 'medium', 'hard'] as const).map(diff => (
+            {(['easy', 'medium', 'hard'] as const).map((diff) => (
               <button
                 key={diff}
                 onClick={() => { sfx.playClick(); setDifficulty(diff); resetGame(); }}
@@ -330,12 +405,18 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
           </div>
         </div>
 
-        {/* Status & 5s AI Thinking State */}
+        {/* Status & AI Thinking State */}
         <div className="text-center mb-6">
           {winner ? (
             <div className="inline-flex items-center gap-2 bg-amber-500/20 border border-amber-500/40 text-amber-500 px-6 py-2.5 rounded-2xl font-bold text-base sm:text-lg">
               <Trophy className="w-5 h-5 text-amber-500" />
-              {winner === 'draw' ? t.xo.draw : `${winner === 'X' ? t.xo.playerX : (gameMode === 'pve' ? t.xo.aiPlayer : t.xo.playerO)} ${t.xo.win}`}
+              {winner === 'draw'
+                ? t.xo.draw
+                : winner === 'X'
+                ? isAr
+                  ? `فزت بالمرحلة ${currentLevel}! (+${stageReward} نقطة)`
+                  : `Stage ${currentLevel} Cleared! (+${stageReward} pts)`
+                : `${gameMode === 'pve' ? t.xo.aiPlayer : t.xo.playerO} ${t.xo.win}`}
             </div>
           ) : isAiThinking ? (
             <div className="inline-flex items-center gap-3 bg-amber-500/15 border border-amber-500/40 text-amber-500 px-6 py-3 rounded-2xl font-bold text-sm sm:text-base animate-pulse">
@@ -360,6 +441,7 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
         <div className="grid grid-cols-3 gap-3.5 max-w-sm mx-auto aspect-square mb-8">
           {board.map((cell, idx) => {
             const isWinningCell = winningLine?.includes(idx);
+            const isHinted = hintCell === idx && cell === null;
             return (
               <button
                 key={idx}
@@ -368,6 +450,8 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
                 className={`flex items-center justify-center text-4xl sm:text-6xl font-black rounded-2xl border transition transform active:scale-95 ${
                   isWinningCell
                     ? 'bg-amber-500 text-slate-950 border-amber-400 shadow-xl shadow-amber-500/30 scale-105'
+                    : isHinted
+                    ? 'bg-emerald-500/20 border-emerald-400 text-emerald-400 ring-2 ring-emerald-400/60'
                     : cell === 'X'
                     ? `${theme === 'light' ? 'bg-slate-100 border-slate-300 text-amber-600' : 'bg-slate-950 border-slate-800 text-amber-400'} shadow-inner`
                     : cell === 'O'
@@ -375,13 +459,24 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
                     : `${theme === 'light' ? 'bg-slate-50 border-slate-200 hover:bg-slate-100 text-slate-300' : 'bg-slate-950/60 border-slate-800 hover:bg-slate-800/80 text-slate-700'}`
                 }`}
               >
-                {cell}
+                {cell ?? (isHinted ? '✦' : null)}
               </button>
             );
           })}
         </div>
 
-        <div className="text-center">
+        <div className="flex flex-wrap items-center justify-center gap-3">
+          {winner === 'X' && currentLevel < MAX_GAME_LEVEL && onSelectStage && (
+            <button
+              type="button"
+              data-testid="next-stage-btn"
+              onClick={() => onSelectStage(currentLevel + 1)}
+              className="inline-flex items-center gap-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 px-6 py-3 rounded-2xl font-black text-sm shadow-lg transition"
+            >
+              <span>{isAr ? `المرحلة ${currentLevel + 1}` : `Next Stage (${currentLevel + 1})`}</span>
+              <ArrowRight className="w-4 h-4" />
+            </button>
+          )}
           <button
             onClick={resetGame}
             className={`inline-flex items-center gap-2 ${theme === 'light' ? 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300' : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'} px-6 py-3 rounded-2xl font-bold text-sm border shadow-lg transition`}
@@ -394,3 +489,4 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
     </div>
   );
 };
+

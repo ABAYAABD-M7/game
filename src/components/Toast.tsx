@@ -1,5 +1,7 @@
-import React, { useEffect } from 'react';
-import { Sparkles, Trophy, Zap, CheckCircle2, Award, X } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { Sparkles, Trophy, Zap, CheckCircle2, Award, X, Share2, Check } from 'lucide-react';
+import { translations } from '../locales/translations';
+import { sfx } from '../utils/audio';
 
 export interface ToastMessage {
   id: string;
@@ -33,14 +35,57 @@ const ToastItem: React.FC<{
   onDismiss: (id: string) => void;
   lang: 'en' | 'ar';
 }> = ({ toast, onDismiss, lang }) => {
+  const [copied, setCopied] = useState(false);
+  const isArabic = lang === 'ar';
+  const t = translations[lang];
+
   useEffect(() => {
+    // Give achievement toasts longer duration (7s) so user has time to view & click share
+    const timeoutDuration = toast.type === 'achievement' ? 7000 : 4000;
     const timer = setTimeout(() => {
       onDismiss(toast.id);
-    }, 4000);
+    }, timeoutDuration);
     return () => clearTimeout(timer);
-  }, [toast.id, onDismiss]);
+  }, [toast.id, toast.type, onDismiss]);
 
-  const isArabic = lang === 'ar';
+  const handleShareAchievement = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    sfx.playClick();
+    const title = isArabic ? toast.titleAr : toast.titleEn;
+    const desc = isArabic ? toast.descAr : toast.descEn;
+    const summary = isArabic
+      ? `🏆 إنجاز جديد في بوابة ألعاب إلياس: ${title}${desc ? ` — ${desc}` : ''}`
+      : `🏆 Achievement Unlocked in Bawabat Al-A'ab Ilyas: ${title}${desc ? ` — ${desc}` : ''}`;
+
+    let success = false;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(summary);
+        success = true;
+      }
+    } catch {
+      // fallback to execCommand below
+    }
+
+    if (!success) {
+      try {
+        const textarea = document.createElement('textarea');
+        textarea.value = summary;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textarea);
+      } catch {
+        // ignore
+      }
+    }
+
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2500);
+  };
 
   const getIcon = () => {
     switch (toast.type) {
@@ -98,6 +143,35 @@ const ToastItem: React.FC<{
           <p className="text-xs text-slate-300 mt-1 leading-snug">
             {isArabic ? toast.descAr : toast.descEn}
           </p>
+        )}
+
+        {/* Social Sharing Button for Achievement Notifications */}
+        {toast.type === 'achievement' && (
+          <div className="mt-2.5 pt-2 border-t border-amber-500/20 flex items-center">
+            <button
+              type="button"
+              data-testid="share-achievement-btn"
+              onClick={handleShareAchievement}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition shadow-sm ${
+                copied
+                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                  : 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 hover:border-amber-400/60'
+              }`}
+              title={isArabic ? 'مشاركة ملخص الإنجاز ونسخه للحافظة' : 'Copy achievement summary to clipboard'}
+            >
+              {copied ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>{t.toast.copiedToClipboard}</span>
+                </>
+              ) : (
+                <>
+                  <Share2 className="w-3.5 h-3.5 text-amber-400" />
+                  <span>{t.toast.shareAchievement}</span>
+                </>
+              )}
+            </button>
+          </div>
         )}
       </div>
 

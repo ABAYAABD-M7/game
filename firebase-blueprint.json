@@ -21,17 +21,31 @@
           "minLength": 1,
           "maxLength": 80
         },
+        "playerId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "totalXp": {
           "type": "integer"
         },
         "level": {
           "type": "integer"
         },
+        "isVip": {
+          "type": "boolean"
+        },
         "played": {
           "type": "integer"
         },
         "wins": {
           "type": "integer"
+        },
+        "avatarPhotoId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
         "createdAt": {
           "type": "string",
@@ -201,6 +215,314 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
+        "playerId": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "senderLevel": {
+          "type": "integer"
+        },
+        "isVip": {
+          "type": "boolean"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "senderName", "text", "createdAt"]
+    },
+    "FeedbackEntry": {
+      "title": "FeedbackEntry",
+      "description": "User submitted feedback, ratings, and suggestions.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "authorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "rating": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5
+        },
+        "category": {
+          "type": "string",
+          "enum": ["gameplay", "bug", "suggestion", "audio_visual", "compliment", "other"]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 1000
+        },
+        "status": {
+          "type": "string",
+          "enum": ["new", "reviewed", "starred"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "authorName", "rating", "category", "message", "createdAt"]
+    },
+    "GameProgressRecord": {
+      "title": "GameProgressRecord",
+      "description": "Private per-game XP, level (1-100), unlocked stage (1-100), high score, and play count.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "gameId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "xp": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000000
+        },
+        "level": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "unlockedStage": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "highScore": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000000
+        },
+        "playCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "gameId", "xp", "level", "unlockedStage", "highScore", "playCount", "updatedAt"]
+    },
+    "GalleryPhotoEntry": {
+      "title": "GalleryPhotoEntry",
+      "description": "Private user photo gallery metadata and personal description (0-500 chars).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "photoId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "isCustom": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "photoId", "title", "description", "isCustom", "updatedAt"]
+    },
+    "PlayerDirectoryEntry": {
+      "title": "PlayerDirectoryEntry",
+      "description": "Public non-PII player ID directory for friend lookup and VIP crown display.",
+      "type": "object",
+      "properties": {
+        "playerId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "level": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "isVip": {
+          "type": "boolean"
+        },
+        "avatarPhotoId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["playerId", "uid", "displayName", "level", "isVip", "updatedAt"]
+    },
+    "FriendRequestDoc": {
+      "title": "FriendRequestDoc",
+      "description": "Cross-user friend relationship and request document indexed by participant UIDs.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fromUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fromPlayerId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fromName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "fromLevel": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "toUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "toPlayerId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "toName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "toLevel": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "accepted", "declined"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "fromUid", "fromPlayerId", "fromName", "fromLevel", "toUid", "toPlayerId", "toName", "toLevel", "status", "createdAt", "updatedAt"]
+    },
+    "DirectThreadDoc": {
+      "title": "DirectThreadDoc",
+      "description": "1-on-1 friend direct message thread header enforcing strictly 2 participants.",
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "participantUids": {
+          "type": "array"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["threadId", "participantUids", "updatedAt"]
+    },
+    "DirectMessageDoc": {
+      "title": "DirectMessageDoc",
+      "description": "Private 1-on-1 message inside a friend direct thread.",
+      "type": "object",
+      "properties": {
+        "senderUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderPlayerId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "senderName": {
           "type": "string",
           "minLength": 1,
@@ -216,7 +538,79 @@
           "format": "date-time"
         }
       },
-      "required": ["uid", "senderName", "text", "createdAt"]
+      "required": ["senderUid", "senderPlayerId", "senderName", "text", "createdAt"]
+    },
+    "PlayroomDoc": {
+      "title": "PlayroomDoc",
+      "description": "Online cross-device multiplayer playroom metadata.",
+      "type": "object",
+      "properties": {
+        "roomId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "hostUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "gameType": {
+          "type": "string",
+          "enum": ["xo", "trivia", "word"]
+        },
+        "isPrivate": {
+          "type": "boolean"
+        },
+        "participantUids": {
+          "type": "array"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["waiting", "playing", "finished"]
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["roomId", "hostUid", "gameType", "isPrivate", "participantUids", "status", "updatedAt"]
+    },
+    "PlayroomMessageDoc": {
+      "title": "PlayroomMessageDoc",
+      "description": "Private text message scoped strictly to members of a playroom.",
+      "type": "object",
+      "properties": {
+        "senderUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderPlayerId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["senderUid", "senderPlayerId", "senderName", "text", "createdAt"]
     }
   },
   "firestore": {
@@ -240,9 +634,45 @@
       "schema": { "$ref": "#/entities/UserAchievement" },
       "description": "Per-user unlocked achievement badge records."
     },
+    "/users/{userId}/gameProgress/{gameId}": {
+      "schema": { "$ref": "#/entities/GameProgressRecord" },
+      "description": "Per-user private game XP, game level (1-100), and unlocked stages (1-100)."
+    },
+    "/users/{userId}/gallery/{photoId}": {
+      "schema": { "$ref": "#/entities/GalleryPhotoEntry" },
+      "description": "Per-user private 100-photo gallery metadata and personal descriptions."
+    },
+    "/playerDirectory/{playerId}": {
+      "schema": { "$ref": "#/entities/PlayerDirectoryEntry" },
+      "description": "Public non-PII player lookup directory keyed by shareable Player ID."
+    },
+    "/friendRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/FriendRequestDoc" },
+      "description": "Friend request and friendship state documents between two player UIDs."
+    },
+    "/directThreads/{threadId}": {
+      "schema": { "$ref": "#/entities/DirectThreadDoc" },
+      "description": "Private 1-on-1 friend chat thread header."
+    },
+    "/directThreads/{threadId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/DirectMessageDoc" },
+      "description": "Private 1-on-1 friend chat messages protected by Master Gate on directThreads."
+    },
+    "/playrooms/{roomId}": {
+      "schema": { "$ref": "#/entities/PlayroomDoc" },
+      "description": "Cross-device multiplayer playroom documents."
+    },
+    "/playrooms/{roomId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/PlayroomMessageDoc" },
+      "description": "Private playroom chat messages protected by Master Gate on playrooms."
+    },
     "/chatMessages/{messageId}": {
       "schema": { "$ref": "#/entities/ChatMessage" },
       "description": "Public real-time global chat messages."
+    },
+    "/feedbacks/{feedbackId}": {
+      "schema": { "$ref": "#/entities/FeedbackEntry" },
+      "description": "User submitted feedbacks, ratings, and reviews."
     }
   }
 }

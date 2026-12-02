@@ -701,6 +701,9 @@ export const ShadowStealth: React.FC<ShadowStealthProps> = ({
                 isOnline={network.isOnline}
                 pingMs={network.pingMs}
                 quality={network.quality}
+                selectedRegion={network.selectedRegion}
+                onSelectRegion={network.onSelectRegion}
+                servers={network.servers}
                 compact
                 onRefresh={network.refreshPing}
               />

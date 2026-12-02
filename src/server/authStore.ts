@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { derivePlayerId, deriveSafeUidFromName } from '../utils/socialAndMultiplayer.ts';
+import { DeviceType, derivePlayerId, deriveSafeUidFromName } from '../utils/socialAndMultiplayer.ts';
 
 export interface StoredAuthAccount {
   uid: string;
@@ -9,6 +9,8 @@ export interface StoredAuthAccount {
   email: string;
   displayName: string;
   passwordHash: string;
+  deviceType?: DeviceType;
+  deviceLabel?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -361,5 +363,19 @@ export class ServerAuthStore {
     if (!existing) return null;
     const { passwordHash: _omit, ...pub } = existing;
     return pub;
+  }
+
+  updateAccountDevice(email: string, deviceType: DeviceType, deviceLabel: string): void {
+    const existing = this.accountsByEmail.get(email.trim().toLowerCase());
+    if (!existing) return;
+    if (existing.deviceType === deviceType && existing.deviceLabel === deviceLabel) return;
+    existing.deviceType = deviceType;
+    existing.deviceLabel = deviceLabel;
+    existing.updatedAt = Date.now();
+    this.saveToDisk();
+  }
+
+  getAllAccounts(): Array<Omit<StoredAuthAccount, 'passwordHash'>> {
+    return Array.from(this.accountsByEmail.values()).map(({ passwordHash: _omit, ...pub }) => pub);
   }
 }

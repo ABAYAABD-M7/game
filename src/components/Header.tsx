@@ -6,7 +6,7 @@ import { MUSIC_TRACKS, MusicTrackId } from '../utils/musicTracks';
 import { Globe, Volume2, VolumeX, Award, Palette, Sparkles, Home, LogOut, User, Music, Trophy, Target, Bot, LogIn, Play, Pause, ChevronDown, Sun, Moon, MessageSquare, Star, ShoppingBag, Users, Crown, Gift } from 'lucide-react';
 import logoImg from '../assets/images/portal_logo_1796078915660.jpg';
 import { NetworkPingBadge } from './NetworkPingBadge';
-import { NetworkQuality } from '../utils/storeAndDifficulty';
+import { NetworkQuality, RegionalServerStatus, ServerRegionId } from '../utils/storeAndDifficulty';
 import { PlayerNameBadge } from './PlayerNameBadge';
 import { isVipPlayer } from '../utils/socialAndMultiplayer';
 
@@ -38,6 +38,9 @@ interface HeaderProps {
     isOnline: boolean;
     pingMs: number | null;
     quality: NetworkQuality;
+    selectedRegion?: ServerRegionId;
+    onSelectRegion?: (region: ServerRegionId) => void;
+    servers?: Record<ServerRegionId, RegionalServerStatus>;
     refreshPing: () => void;
   };
   activeGameId: string | null;
@@ -349,6 +352,9 @@ export const Header: React.FC<HeaderProps> = ({
               isOnline={network.isOnline}
               pingMs={network.pingMs}
               quality={network.quality}
+              selectedRegion={network.selectedRegion}
+              onSelectRegion={network.onSelectRegion}
+              servers={network.servers}
               onRefresh={network.refreshPing}
             />
           )}

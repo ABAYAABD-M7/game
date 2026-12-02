@@ -496,9 +496,48 @@ export function formatCountdownHhMmSs(totalSeconds: number): string {
   return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-// --- Network & Ping Quality Classifier ---
+// --- Network, Regional Servers (EU / ME) & Ping Quality Classifier ---
 
 export type NetworkQuality = 'excellent' | 'good' | 'fair' | 'offline';
+export type ServerRegionId = 'eu' | 'me';
+
+export interface ServerRegionDefinition {
+  id: ServerRegionId;
+  code: 'EU' | 'ME';
+  nameEn: string;
+  nameAr: string;
+  locationEn: string;
+  locationAr: string;
+}
+
+export const SERVER_REGIONS: Record<ServerRegionId, ServerRegionDefinition> = {
+  eu: {
+    id: 'eu',
+    code: 'EU',
+    nameEn: 'Europe Server',
+    nameAr: 'السيرفر الأوروبي',
+    locationEn: 'London / Frankfurt (EU-West)',
+    locationAr: 'لندن / فرانكفورت (EU)',
+  },
+  me: {
+    id: 'me',
+    code: 'ME',
+    nameEn: 'Middle East Server',
+    nameAr: 'سيرفر الشرق الأوسط',
+    locationEn: 'Riyadh / Dubai (ME-Central)',
+    locationAr: 'الرياض / دبي (ME)',
+  },
+};
+
+export interface RegionalServerStatus extends ServerRegionDefinition {
+  isOnline: boolean;
+  pingMs: number | null;
+  quality: NetworkQuality;
+}
+
+export function normalizeServerRegion(raw?: string | null): ServerRegionId {
+  return raw === 'me' ? 'me' : 'eu';
+}
 
 export function classifyPingQuality(pingMs: number | null, isOnline: boolean): NetworkQuality {
   if (!isOnline || pingMs === null) return 'offline';
@@ -527,6 +566,9 @@ export interface GamePowerUpProps {
     isOnline: boolean;
     pingMs: number | null;
     quality: NetworkQuality;
+    selectedRegion?: ServerRegionId;
+    onSelectRegion?: (region: ServerRegionId) => void;
+    servers?: Record<ServerRegionId, RegionalServerStatus>;
     refreshPing: () => void;
   };
   currentLevel?: number;

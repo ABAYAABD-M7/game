@@ -31,7 +31,7 @@ import {
   getStageTier,
 } from '../utils/stageProgression';
 import { NetworkPingBadge } from './NetworkPingBadge';
-import { NetworkQuality } from '../utils/storeAndDifficulty';
+import { NetworkQuality, RegionalServerStatus, ServerRegionId } from '../utils/storeAndDifficulty';
 
 interface InGameCommandBarProps {
   lang: Language;
@@ -54,6 +54,9 @@ interface InGameCommandBarProps {
     isOnline: boolean;
     pingMs: number | null;
     quality: NetworkQuality;
+    selectedRegion?: ServerRegionId;
+    onSelectRegion?: (region: ServerRegionId) => void;
+    servers?: Record<ServerRegionId, RegionalServerStatus>;
     refreshPing: () => void;
   };
 }
@@ -369,6 +372,9 @@ export const InGameCommandBar: React.FC<InGameCommandBarProps> = ({
               isOnline={network.isOnline}
               pingMs={network.pingMs}
               quality={network.quality}
+              selectedRegion={network.selectedRegion}
+              onSelectRegion={network.onSelectRegion}
+              servers={network.servers}
               compact
               onRefresh={network.refreshPing}
             />

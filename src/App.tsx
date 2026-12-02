@@ -1,6 +1,13 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { onAuthStateChanged, signOut, User as FirebaseUser } from 'firebase/auth';
-import { auth, ensureAuthPersistence, testFirestoreConnection, waitForAuthReady } from './lib/firebase';
+import {
+  auth,
+  completeGoogleRedirectSignIn,
+  ensureAuthPersistence,
+  getFirebaseUserDisplayName,
+  testFirestoreConnection,
+  waitForAuthReady,
+} from './lib/firebase';
 import { safeFetchJson } from './utils/safeFetch';
 import {
   CloudUserProfile,
@@ -258,9 +265,16 @@ export default function App() {
     document.documentElement.setAttribute('dir', 'rtl');
     document.documentElement.setAttribute('lang', 'ar');
 
-    // Configure durable Firebase Auth persistence & verify Firestore connection on boot
+    // Configure durable Firebase Auth persistence, handle Google redirect return & verify Firestore connection on boot
     ensureAuthPersistence().catch(() => {});
     testFirestoreConnection().catch(() => {});
+    completeGoogleRedirectSignIn().then((redirectRes) => {
+      if (!isMounted) return;
+      if (redirectRes.user) {
+        localStorage.setItem('ilyas_auth_mode', 'firebase');
+        serverSessionActiveRef.current = false;
+      }
+    });
 
     // Restore persistent server-side session cookie (if logged in with email/username/password)
     safeFetchJson<{
@@ -309,7 +323,7 @@ export default function App() {
       if (user) {
         serverSessionActiveRef.current = false;
         localStorage.setItem('ilyas_auth_mode', 'firebase');
-        const label = user.displayName || user.email || user.uid;
+        const label = getFirebaseUserDisplayName(user);
         localStorage.setItem('ilyas_chat_username', label);
         if (user.email) {
           localStorage.setItem('ilyas_chat_email', user.email);
@@ -474,7 +488,13 @@ export default function App() {
     setSevenDayState(loadSevenDayRewardState(currentUser));
     let loadedStore = loadStoreState(currentUser);
 
-    const isOwner = currentUser?.toLowerCase() === 'aza12ghmi80' || currentUser?.toLowerCase() === 'aza12ghmi80@gmail.com';
+    const savedEmail =
+      firebaseUser?.email?.toLowerCase() ||
+      (typeof window !== 'undefined' ? (localStorage.getItem('ilyas_chat_email') || '').toLowerCase() : '');
+    const isOwner =
+      currentUser?.toLowerCase() === 'aza12ghmi80' ||
+      currentUser?.toLowerCase() === 'aza12ghmi80@gmail.com' ||
+      savedEmail === 'aza12ghmi80@gmail.com';
     if (isOwner) {
       loadedStore = {
         ...loadedStore,
@@ -1624,6 +1644,18 @@ export default function App() {
         lang={lang}
         theme={theme}
         currentUser={currentUser}
+        activePlayerIdentity={
+          currentUser
+            ? {
+                ...social.myIdentity,
+                online: true,
+                currency: storeState.walletPoints,
+                isOwner:
+                  currentUser.toLowerCase().includes('aza12ghmi80') ||
+                  currentUser.toLowerCase().includes('aza12ghmi8'),
+              }
+            : undefined
+        }
         walletPoints={storeState.walletPoints}
         onGrantInfiniteCurrency={handleOwnerGrantInfiniteCurrency}
         onMaxAllLevels={handleOwnerMaxAllLevels}

@@ -26,6 +26,8 @@ import {
   validateFeedbackPayload,
 } from './src/utils/feedback.ts';
 import {
+  classifyDeviceInfo,
+  DeviceType,
   normalizeRoomCode,
   OnlineGameType,
 } from './src/utils/socialAndMultiplayer.ts';
@@ -86,6 +88,29 @@ function isRequestSecure(req: express.Request): boolean {
   return false;
 }
 
+function classifyServerDevice(
+  headers: http.IncomingHttpHeaders,
+  explicitType?: unknown,
+  explicitLabel?: unknown
+): { deviceType: DeviceType; deviceLabel: string } {
+  const ua = typeof headers['user-agent'] === 'string' ? headers['user-agent'] : '';
+  const chMobileRaw = headers['sec-ch-ua-mobile'];
+  const hintMobile =
+    typeof chMobileRaw === 'string' ? chMobileRaw.includes('?1') : null;
+  const fromHeaders = classifyDeviceInfo(ua, hintMobile);
+
+  const cleanType: DeviceType =
+    explicitType === 'mobile' || explicitType === 'pc'
+      ? explicitType
+      : fromHeaders.deviceType;
+  const cleanLabel =
+    typeof explicitLabel === 'string' && explicitLabel.trim().length > 0
+      ? explicitLabel.trim().slice(0, 32)
+      : fromHeaders.deviceLabel;
+
+  return { deviceType: cleanType, deviceLabel: cleanLabel };
+}
+
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
@@ -99,9 +124,17 @@ async function startServer() {
     next(err);
   });
 
-  // Health probe
-  app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
+  // Health probe (supports EU and Middle East server selector)
+  app.get('/api/health', (req, res) => {
+    const rawRegion = typeof req.query.region === 'string' ? req.query.region.toLowerCase() : 'eu';
+    const region = rawRegion === 'me' ? 'me' : 'eu';
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      region,
+      hostRegion: 'europe-west2',
+      serverTime: Date.now(),
+    });
   });
 
   const authStore = new ServerAuthStore({
@@ -109,6 +142,20 @@ async function startServer() {
   });
   // --- Authoritative Social, Friends, Private DMs & Online Playroom Hub ---
   const socialHub = new SocialMultiplayerHub();
+
+  // Hydrate previously persisted real accounts into socialHub (initially offline until heartbeat/WS)
+  for (const acc of authStore.getAllAccounts()) {
+    socialHub.registerPlayer({
+      playerId: acc.playerId,
+      uid: acc.uid,
+      displayName: acc.displayName,
+      level: 1,
+      deviceType: acc.deviceType,
+      deviceLabel: acc.deviceLabel,
+      online: false,
+      lastSeenAt: new Date(acc.updatedAt || acc.createdAt || Date.now()).toISOString(),
+    });
+  }
 
   // --- Custom Email, Username & Password Authentication + Persistent Session ---
   app.post('/api/auth/login', async (req, res) => {
@@ -136,11 +183,17 @@ async function startServer() {
         console.warn('SQL profile sync skipped during login:', dbErr instanceof Error ? dbErr.message : dbErr);
       }
 
+      const device = classifyServerDevice(req.headers, req.body?.deviceType, req.body?.deviceLabel);
+      authStore.updateAccountDevice(account.email, device.deviceType, device.deviceLabel);
+
       socialHub.registerPlayer({
         playerId: account.playerId,
         uid: account.uid,
         displayName: account.displayName,
         level: 1,
+        deviceType: device.deviceType,
+        deviceLabel: device.deviceLabel,
+        online: true,
       });
 
       const token = signSessionToken({
@@ -186,11 +239,17 @@ async function startServer() {
       return res.json({ ok: true, authenticated: false, user: null });
     }
 
+    const device = classifyServerDevice(req.headers);
+    authStore.updateAccountDevice(sessionUser.email, device.deviceType, device.deviceLabel);
+
     socialHub.registerPlayer({
       playerId: sessionUser.playerId,
       uid: sessionUser.uid,
       displayName: sessionUser.displayName,
       level: 1,
+      deviceType: device.deviceType,
+      deviceLabel: device.deviceLabel,
+      online: true,
     });
 
     return res.json({
@@ -241,6 +300,27 @@ async function startServer() {
     }
     res.setHeader('Cache-Control', 'no-store');
     res.json({ ok: true });
+  });
+
+  app.post('/api/social/presence', (req, res) => {
+    const uid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
+    const displayName = typeof req.body?.displayName === 'string' ? req.body.displayName.trim() : '';
+    if (!uid || !displayName) {
+      return res.status(400).json({ error: 'uid and displayName are required.' });
+    }
+    const device = classifyServerDevice(req.headers, req.body?.deviceType, req.body?.deviceLabel);
+    const player = socialHub.registerPlayer({
+      playerId: typeof req.body?.playerId === 'string' ? req.body.playerId : undefined,
+      uid,
+      displayName,
+      level: Number(req.body?.level || 1),
+      avatarPhotoId: typeof req.body?.avatarPhotoId === 'string' ? req.body.avatarPhotoId : undefined,
+      deviceType: device.deviceType,
+      deviceLabel: device.deviceLabel,
+      online: true,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, player });
   });
 
   app.get('/api/social/player/:playerId', (req, res) => {
@@ -931,6 +1011,7 @@ async function startServer() {
   const socketToPlayerId = new Map<WebSocket, string>();
   const playerSockets = new Map<string, Set<WebSocket>>();
   const socketRoomCode = new Map<WebSocket, string>();
+  const socketDeviceInfo = new WeakMap<WebSocket, { deviceType: DeviceType; deviceLabel: string }>();
 
   const sendJson = (ws: WebSocket, payload: unknown) => {
     if (ws.readyState === WebSocket.OPEN) {
@@ -994,12 +1075,25 @@ async function startServer() {
 
         if (type === 'social:register') {
           const prevPid = socketToPlayerId.get(ws);
+          const wsDevice = socketDeviceInfo.get(ws);
+          const resolvedDeviceType: DeviceType | undefined =
+            msg.deviceType === 'mobile' || msg.deviceType === 'pc'
+              ? msg.deviceType
+              : wsDevice?.deviceType;
+          const resolvedDeviceLabel =
+            typeof msg.deviceLabel === 'string' && msg.deviceLabel.trim()
+              ? msg.deviceLabel.trim().slice(0, 32)
+              : wsDevice?.deviceLabel;
+
           const profile = socialHub.registerPlayer({
             playerId: typeof msg.playerId === 'string' ? msg.playerId : undefined,
             uid: typeof msg.uid === 'string' ? msg.uid : 'guest',
             displayName: typeof msg.displayName === 'string' ? msg.displayName : 'Player',
             level: Number(msg.level || 1),
             avatarPhotoId: typeof msg.avatarPhotoId === 'string' ? msg.avatarPhotoId : undefined,
+            deviceType: resolvedDeviceType,
+            deviceLabel: resolvedDeviceLabel,
+            online: true,
           });
 
           if (prevPid && prevPid !== profile.playerId) {
@@ -1285,7 +1379,9 @@ async function startServer() {
           wss.emit('connection', ws, reqUrl);
         });
       } else if (reqUrl.pathname === '/ws/social') {
+        const deviceInfo = classifyServerDevice(req.headers);
         socialWss.handleUpgrade(req, socket, head, (ws) => {
+          socketDeviceInfo.set(ws, deviceInfo);
           socialWss.emit('connection', ws, reqUrl);
         });
       } else {

@@ -1,4 +1,5 @@
 import {
+  DeviceType,
   FriendRequestRecord,
   ONLINE_TRIVIA_QUESTIONS,
   ONLINE_WORD_PROMPTS,
@@ -23,6 +24,10 @@ export interface RegisterPlayerInput {
   displayName: string;
   level: number;
   avatarPhotoId?: string;
+  deviceType?: DeviceType;
+  deviceLabel?: string;
+  online?: boolean;
+  lastSeenAt?: string;
 }
 
 export interface RoomMoveInput {
@@ -51,16 +56,29 @@ export class SocialMultiplayerHub {
     const cleanUid = input.uid.trim().slice(0, 128) || cleanName;
     const rawId = input.playerId ? normalizePlayerId(input.playerId) : derivePlayerId(cleanUid);
     const playerId = isSafePlayerId(rawId) ? rawId : derivePlayerId(cleanUid);
-    const clampedLevel = Math.max(1, Math.min(100, Math.floor(Number(input.level) || 1)));
-    const isOwner = cleanUid.toLowerCase().includes('aza12ghmi80') || cleanUid.toLowerCase().includes('aza12ghmi8') || cleanName.toLowerCase().includes('aza12ghmi8');
+    const existing = this.players.get(playerId);
+    const clampedLevel = Math.max(
+      existing?.level ?? 1,
+      Math.max(1, Math.min(100, Math.floor(Number(input.level) || 1)))
+    );
+    const isOwner =
+      cleanUid.toLowerCase().includes('aza12ghmi80') ||
+      cleanUid.toLowerCase().includes('aza12ghmi8') ||
+      cleanName.toLowerCase().includes('aza12ghmi8');
+    const resolvedOnline = typeof input.online === 'boolean' ? input.online : true;
+    const resolvedDeviceType = input.deviceType ?? existing?.deviceType;
+    const resolvedDeviceLabel = input.deviceLabel ?? existing?.deviceLabel;
     const summary: PlayerSummary = {
       playerId,
       uid: cleanUid,
       displayName: cleanName,
       level: isOwner ? 100 : clampedLevel,
       isVip: isOwner ? true : isVipPlayer(clampedLevel),
-      avatarPhotoId: input.avatarPhotoId || undefined,
-      online: true,
+      avatarPhotoId: input.avatarPhotoId || existing?.avatarPhotoId || undefined,
+      online: resolvedOnline,
+      deviceType: resolvedDeviceType,
+      deviceLabel: resolvedDeviceLabel,
+      lastSeenAt: input.lastSeenAt || new Date().toISOString(),
       isBanned: this.bannedPlayerIds.has(playerId),
       isMuted: this.mutedPlayerIds.has(playerId),
       currency: this.playerCurrency.get(playerId) ?? (isOwner ? 999999999 : 5000),
@@ -76,7 +94,9 @@ export class SocialMultiplayerHub {
         p.level = summary.level;
         p.isVip = summary.isVip;
         p.avatarPhotoId = summary.avatarPhotoId;
-        p.online = true;
+        p.online = resolvedOnline;
+        p.deviceType = summary.deviceType;
+        p.deviceLabel = summary.deviceLabel;
       }
     }
     return summary;
@@ -87,6 +107,7 @@ export class SocialMultiplayerHub {
     const existing = this.players.get(normalized);
     if (existing) {
       existing.online = online;
+      existing.lastSeenAt = new Date().toISOString();
     }
     for (const room of this.rooms.values()) {
       const p = room.participants.find((item) => item.playerId === normalized);

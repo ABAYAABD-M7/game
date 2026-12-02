@@ -101,6 +101,8 @@ import {
   classifyPingQuality,
   formatCountdownMmSs,
   formatCountdownHhMmSs,
+  SERVER_REGIONS,
+  normalizeServerRegion,
 } from './storeAndDifficulty';
 import {
   DAILY_LOGIN_BONUS_POINTS,
@@ -122,6 +124,7 @@ import {
   makeDmThreadId,
   normalizeRoomCode,
   checkTicTacToeWinner,
+  classifyDeviceInfo,
 } from './socialAndMultiplayer';
 import { SocialMultiplayerHub } from '../server/socialHub';
 import {
@@ -1266,6 +1269,75 @@ test('WebKit pattern errors, static-host local fallback login/recovery, and disk
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('classifyDeviceInfo, regional EU/ME server definitions, and SocialMultiplayerHub device tracking work properly', () => {
+  const iphone = classifyDeviceInfo('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)');
+  assert.equal(iphone.deviceType, 'mobile');
+  assert.equal(iphone.deviceLabel, 'iPhone');
+
+  const ipadUa = classifyDeviceInfo('Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X)');
+  assert.equal(ipadUa.deviceType, 'mobile');
+  assert.equal(ipadUa.deviceLabel, 'iPad');
+
+  const mobileHint = classifyDeviceInfo('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', true);
+  assert.equal(mobileHint.deviceType, 'mobile');
+  assert.equal(mobileHint.deviceLabel, 'Mobile');
+
+  const android = classifyDeviceInfo('Mozilla/5.0 (Linux; Android 14; Pixel 8) Mobile');
+  assert.equal(android.deviceType, 'mobile');
+  assert.equal(android.deviceLabel, 'Android');
+
+  const winPc = classifyDeviceInfo('Mozilla/5.0 (Windows NT 10.0; Win64; x64)');
+  assert.equal(winPc.deviceType, 'pc');
+  assert.equal(winPc.deviceLabel, 'Windows PC');
+
+  const macPc = classifyDeviceInfo('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5)');
+  assert.equal(macPc.deviceType, 'pc');
+  assert.equal(macPc.deviceLabel, 'Mac');
+
+  assert.equal(normalizeServerRegion('eu'), 'eu');
+  assert.equal(normalizeServerRegion('me'), 'me');
+  assert.equal(normalizeServerRegion('unknown'), 'eu');
+  assert.equal(SERVER_REGIONS.eu.code, 'EU');
+  assert.equal(SERVER_REGIONS.me.code, 'ME');
+
+  const hub = new SocialMultiplayerHub();
+  const hydrated = hub.registerPlayer({
+    playerId: 'ilyas_1',
+    uid: 'uid_1',
+    displayName: 'Ilyas',
+    level: 100,
+    deviceType: 'mobile',
+    deviceLabel: 'iPhone',
+    lastSeenAt: '2026-12-02T17:00:00.000Z',
+    online: false,
+  });
+  assert.equal(hydrated.online, false);
+  assert.equal(hydrated.isVip, true);
+  assert.equal(hydrated.deviceType, 'mobile');
+  assert.equal(hydrated.deviceLabel, 'iPhone');
+
+  const activePc = hub.registerPlayer({
+    playerId: 'player_pc',
+    uid: 'uid_pc',
+    displayName: 'DesktopPlayer',
+    level: 4,
+    deviceType: 'pc',
+    deviceLabel: 'Windows PC',
+  });
+  assert.equal(activePc.online, true);
+  assert.equal(activePc.isVip, false);
+  assert.equal(activePc.deviceType, 'pc');
+  assert.equal(activePc.deviceLabel, 'Windows PC');
+
+  hub.setPlayerOnline(hydrated.playerId, true);
+  const list = hub.getOnlinePlayers();
+  const updatedIlyas = list.find((p) => p.playerId === hydrated.playerId);
+  assert.ok(updatedIlyas);
+  assert.equal(updatedIlyas.online, true);
+  assert.equal(updatedIlyas.deviceType, 'mobile');
+  assert.ok(updatedIlyas.lastSeenAt);
 });
 
 

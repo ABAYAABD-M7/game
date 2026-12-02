@@ -25,6 +25,7 @@ import {
   recordAuditLog,
 } from '../utils/auditLogs';
 import { PlayerSummary } from '../utils/socialAndMultiplayer';
+import { fetchCloudPlayerDirectory } from '../lib/firestoreSync';
 import { PlayerNameBadge } from './PlayerNameBadge';
 import {
   ShieldCheck,
@@ -52,6 +53,8 @@ import {
   AlertTriangle,
   RefreshCw,
   Plus,
+  Smartphone,
+  Monitor,
 } from 'lucide-react';
 
 interface OwnerDashboardModalProps {
@@ -60,6 +63,7 @@ interface OwnerDashboardModalProps {
   lang: Language;
   theme?: string;
   currentUser: string | null;
+  activePlayerIdentity?: PlayerSummary;
   walletPoints: number;
   onGrantInfiniteCurrency: () => void;
   onMaxAllLevels: () => void;
@@ -78,6 +82,7 @@ export const OwnerDashboardModal: React.FC<OwnerDashboardModalProps> = ({
   lang,
   theme = 'dark',
   currentUser,
+  activePlayerIdentity,
   walletPoints,
   onGrantInfiniteCurrency,
   onMaxAllLevels,
@@ -145,9 +150,28 @@ export const OwnerDashboardModal: React.FC<OwnerDashboardModalProps> = ({
       (p) =>
         p.displayName.toLowerCase().includes(q) ||
         p.playerId.toLowerCase().includes(q) ||
-        p.uid.toLowerCase().includes(q)
+        p.uid.toLowerCase().includes(q) ||
+        (p.deviceLabel || '').toLowerCase().includes(q) ||
+        (p.deviceType || '').toLowerCase().includes(q)
     );
   }, [playersList, playerSearch]);
+
+  const playerStats = useMemo(() => {
+    let onlineCount = 0;
+    let mobileCount = 0;
+    let pcCount = 0;
+    for (const p of playersList) {
+      if (p.online) onlineCount += 1;
+      if (p.deviceType === 'mobile') mobileCount += 1;
+      else if (p.deviceType === 'pc') pcCount += 1;
+    }
+    return {
+      total: playersList.length,
+      onlineCount,
+      mobileCount,
+      pcCount,
+    };
+  }, [playersList]);
 
   const loadAuditLogsData = () => {
     setAuditLogs(loadAuditLogs());
@@ -156,62 +180,67 @@ export const OwnerDashboardModal: React.FC<OwnerDashboardModalProps> = ({
   const fetchOnlinePlayers = async () => {
     setIsLoadingPlayers(true);
     try {
-      const res = await safeFetchJson<{ players?: typeof playersList }>('/api/owner/players', {
-        headers: {
-          'x-owner-passcode': 'ilyas4440',
-          'x-owner-email': 'aza12ghmi8@gmail.com',
-        },
-      });
-      if (res.ok && res.data && Array.isArray(res.data.players)) {
-        setPlayersList(res.data.players);
-        return;
+      const merged = new Map<string, PlayerSummary>();
+
+      // 1. Real connected & persisted players from backend server
+      try {
+        const res = await safeFetchJson<{ players?: PlayerSummary[] }>('/api/owner/players', {
+          headers: {
+            'x-owner-passcode': 'ilyas4440',
+            'x-owner-email': 'aza12ghmi80@gmail.com',
+          },
+        });
+        if (res.ok && res.data && Array.isArray(res.data.players)) {
+          for (const p of res.data.players) {
+            merged.set(p.playerId, p);
+          }
+        }
+      } catch {
+        // Server endpoint may not be present on static hosting
       }
-    } catch {
-      // fallback to mock registered list if server unavailable
+
+      // 2. Real registered players from Firestore public directory
+      try {
+        const cloudPlayers = await fetchCloudPlayerDirectory();
+        for (const cp of cloudPlayers) {
+          const existing = merged.get(cp.playerId);
+          if (!existing) {
+            merged.set(cp.playerId, cp);
+          } else {
+            merged.set(cp.playerId, {
+              ...cp,
+              ...existing,
+              level: Math.max(cp.level, existing.level),
+              isVip: Boolean(cp.isVip || existing.isVip),
+            });
+          }
+        }
+      } catch {
+        // Firestore read skipped if unauthenticated or offline
+      }
+
+      // 3. Ensure active signed-in session (Mobile or PC) is reflected accurately
+      if (activePlayerIdentity && currentUser) {
+        const prev = merged.get(activePlayerIdentity.playerId);
+        merged.set(activePlayerIdentity.playerId, {
+          ...prev,
+          ...activePlayerIdentity,
+          online: true,
+          level: Math.max(prev?.level ?? 1, activePlayerIdentity.level),
+          isVip: Boolean(prev?.isVip || activePlayerIdentity.isVip),
+          currency: Math.max(prev?.currency ?? 0, activePlayerIdentity.currency ?? walletPoints),
+        });
+      }
+
+      const sorted = Array.from(merged.values()).sort((a, b) => {
+        if (Boolean(a.online) !== Boolean(b.online)) return a.online ? -1 : 1;
+        if (Boolean(a.isOwner) !== Boolean(b.isOwner)) return a.isOwner ? -1 : 1;
+        return b.level - a.level;
+      });
+      setPlayersList(sorted);
     } finally {
       setIsLoadingPlayers(false);
     }
-
-    // Default active players fallback
-    setPlayersList([
-      {
-        playerId: 'ILY-OWNER1',
-        uid: 'aza12ghmi80',
-        displayName: 'aza12ghmi80 (Owner)',
-        level: 100,
-        isVip: true,
-        online: true,
-        isOwner: true,
-        currency: 999999999,
-      },
-      {
-        playerId: 'ILY-7K9P2M',
-        uid: 'karim_runner',
-        displayName: 'Karim_Reflex',
-        level: 42,
-        isVip: false,
-        online: true,
-        currency: 4500,
-      },
-      {
-        playerId: 'ILY-4B8X1Q',
-        uid: 'layla_trivia',
-        displayName: 'Layla_Q',
-        level: 88,
-        isVip: false,
-        online: true,
-        currency: 12500,
-      },
-      {
-        playerId: 'ILY-9Z2M5P',
-        uid: 'sami_pro',
-        displayName: 'Sami_AlMansoor',
-        level: 100,
-        isVip: true,
-        online: false,
-        currency: 85000,
-      },
-    ]);
   };
 
   const fetchFeedbacks = async () => {
@@ -219,7 +248,7 @@ export const OwnerDashboardModal: React.FC<OwnerDashboardModalProps> = ({
       const res = await safeFetchJson<{ feedbacks?: typeof feedbacks }>('/api/feedback', {
         headers: {
           'x-owner-passcode': 'ilyas4440',
-          'x-owner-email': 'aza12ghmi8@gmail.com',
+          'x-owner-email': 'aza12ghmi80@gmail.com',
         },
       });
       if (res.ok && res.data && Array.isArray(res.data.feedbacks)) {
@@ -341,7 +370,7 @@ export const OwnerDashboardModal: React.FC<OwnerDashboardModalProps> = ({
         headers: {
           'Content-Type': 'application/json',
           'x-owner-passcode': 'ilyas4440',
-          'x-owner-email': 'aza12ghmi8@gmail.com',
+          'x-owner-email': 'aza12ghmi80@gmail.com',
         },
         body: JSON.stringify({
           action,
@@ -936,6 +965,44 @@ export const OwnerDashboardModal: React.FC<OwnerDashboardModalProps> = ({
               {/* TAB 3: REAL-TIME PLAYER MANAGEMENT */}
               {activeTab === 'players' && (
                 <div className="space-y-4">
+                  {/* Live Real Player & Device Summary */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                    <div className="p-3 rounded-2xl bg-slate-900/90 border border-slate-800">
+                      <div className="text-[11px] text-slate-400">
+                        {isArabic ? 'اللاعبون الحقيقيون' : 'Real Players'}
+                      </div>
+                      <div className="text-lg font-black text-white tabular-nums mt-0.5">
+                        {playerStats.total}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/30">
+                      <div className="text-[11px] text-emerald-300">
+                        {isArabic ? 'متصل الآن' : 'Online Now'}
+                      </div>
+                      <div className="text-lg font-black text-emerald-400 tabular-nums mt-0.5">
+                        {playerStats.onlineCount}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-2xl bg-cyan-500/10 border border-cyan-500/30">
+                      <div className="text-[11px] text-cyan-300 flex items-center gap-1">
+                        <Smartphone className="w-3.5 h-3.5" />
+                        <span>{isArabic ? 'هاتف (Mobile)' : 'Mobile Phone'}</span>
+                      </div>
+                      <div className="text-lg font-black text-cyan-300 tabular-nums mt-0.5">
+                        {playerStats.mobileCount}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-2xl bg-violet-500/10 border border-violet-500/30">
+                      <div className="text-[11px] text-violet-300 flex items-center gap-1">
+                        <Monitor className="w-3.5 h-3.5" />
+                        <span>{isArabic ? 'كمبيوتر (PC)' : 'Desktop / PC'}</span>
+                      </div>
+                      <div className="text-lg font-black text-violet-300 tabular-nums mt-0.5">
+                        {playerStats.pcCount}
+                      </div>
+                    </div>
+                  </div>
+
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="relative flex-1 min-w-[200px]">
                       <Search className="w-4 h-4 text-slate-400 absolute left-3 top-3 rtl:right-3 rtl:left-auto" />
@@ -943,7 +1010,7 @@ export const OwnerDashboardModal: React.FC<OwnerDashboardModalProps> = ({
                         type="text"
                         value={playerSearch}
                         onChange={(e) => setPlayerSearch(e.target.value)}
-                        placeholder={isArabic ? 'بحث بالاسم، المعرف، أو الحساب...' : 'Search players by name, ID, or status...'}
+                        placeholder={isArabic ? 'بحث بالاسم، المعرف، أو الجهاز (هاتف/PC)...' : 'Search players by name, ID, or device...'}
                         className="w-full py-2.5 pl-9 pr-3 rtl:pr-9 rtl:pl-3 rounded-xl text-xs bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-cyan-400"
                       />
                     </div>
@@ -951,7 +1018,7 @@ export const OwnerDashboardModal: React.FC<OwnerDashboardModalProps> = ({
                     <button
                       type="button"
                       onClick={fetchOnlinePlayers}
-                      className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold flex items-center gap-1.5 transition"
+                      className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${isLoadingPlayers ? 'animate-spin' : ''}`} />
                       <span>{isArabic ? 'تحديث المتصلين' : 'Refresh Live'}</span>
@@ -962,7 +1029,7 @@ export const OwnerDashboardModal: React.FC<OwnerDashboardModalProps> = ({
                   {inspectedPlayer && (
                     <div className="p-4 rounded-2xl bg-slate-900 border border-cyan-500/40 flex flex-col sm:flex-row items-center justify-between gap-4 animate-scale-up">
                       <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
                           <PlayerNameBadge
                             name={inspectedPlayer.displayName}
                             level={inspectedPlayer.level}
@@ -970,8 +1037,28 @@ export const OwnerDashboardModal: React.FC<OwnerDashboardModalProps> = ({
                             nameClassName="font-black text-sm"
                           />
                           <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${inspectedPlayer.online ? 'bg-emerald-500/20 text-emerald-300' : 'bg-slate-800 text-slate-400'}`}>
-                            {inspectedPlayer.online ? 'ONLINE' : 'OFFLINE'}
+                            {inspectedPlayer.online ? (isArabic ? 'متصل' : 'ONLINE') : (isArabic ? 'غير متصل' : 'OFFLINE')}
                           </span>
+                          {inspectedPlayer.deviceType && (
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold inline-flex items-center gap-1 ${
+                                inspectedPlayer.deviceType === 'mobile'
+                                  ? 'bg-cyan-500/20 text-cyan-300'
+                                  : 'bg-violet-500/20 text-violet-300'
+                              }`}
+                            >
+                              {inspectedPlayer.deviceType === 'mobile' ? (
+                                <Smartphone className="w-3 h-3" />
+                              ) : (
+                                <Monitor className="w-3 h-3" />
+                              )}
+                              <span>
+                                {inspectedPlayer.deviceType === 'mobile'
+                                  ? `${isArabic ? 'هاتف' : 'Mobile'}${inspectedPlayer.deviceLabel ? ` (${inspectedPlayer.deviceLabel})` : ''}`
+                                  : `${isArabic ? 'كمبيوتر' : 'PC'}${inspectedPlayer.deviceLabel ? ` (${inspectedPlayer.deviceLabel})` : ''}`}
+                              </span>
+                            </span>
+                          )}
                         </div>
                         <div className="text-xs text-slate-400 mt-1 flex flex-wrap gap-x-3 gap-y-0.5 font-mono" dir="ltr">
                           <span>ID: {inspectedPlayer.playerId}</span>
@@ -1000,6 +1087,7 @@ export const OwnerDashboardModal: React.FC<OwnerDashboardModalProps> = ({
                           <tr className="border-b border-slate-800 bg-slate-950/80 text-slate-400 font-bold">
                             <th className="py-3 px-4 text-start">{isArabic ? 'اللاعب' : 'Player'}</th>
                             <th className="py-3 px-3 text-start">ID</th>
+                            <th className="py-3 px-3 text-start">{isArabic ? 'الجهاز' : 'Device'}</th>
                             <th className="py-3 px-3 text-start">{isArabic ? 'المستوى' : 'Level'}</th>
                             <th className="py-3 px-3 text-start">{isArabic ? 'الرصيد' : 'Points'}</th>
                             <th className="py-3 px-3 text-start">{isArabic ? 'الحالة' : 'Status'}</th>
@@ -1007,41 +1095,83 @@ export const OwnerDashboardModal: React.FC<OwnerDashboardModalProps> = ({
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-800/60">
-                          {filteredPlayers.map((player) => (
-                            <tr key={player.playerId} className="hover:bg-slate-800/30 transition">
-                              <td className="py-3 px-4 font-bold text-white">
-                                <PlayerNameBadge
-                                  name={player.displayName}
-                                  level={player.level}
-                                  isVip={player.isVip}
-                                  compact
-                                  nameClassName="font-extrabold"
-                                />
+                          {filteredPlayers.length === 0 ? (
+                            <tr>
+                              <td colSpan={7} className="py-10 text-center text-slate-400 text-xs">
+                                {isLoadingPlayers
+                                  ? isArabic
+                                    ? 'جاري تحميل اللاعبين الحقيقيين...'
+                                    : 'Loading real players...'
+                                  : isArabic
+                                  ? 'لا يوجد لاعبون مسجلون مطابقون للبحث حالياً.'
+                                  : 'No real registered players found yet.'}
                               </td>
-                              <td className="py-3 px-3 font-mono text-cyan-400" dir="ltr">
-                                {player.playerId}
-                              </td>
-                              <td className="py-3 px-3 font-bold text-amber-400 tabular-nums">
-                                Lv {player.level}
-                              </td>
-                              <td className="py-3 px-3 font-mono text-emerald-400 tabular-nums">
-                                {(player.currency || 0).toLocaleString()}
-                              </td>
-                              <td className="py-3 px-3">
-                                {player.isBanned ? (
-                                  <span className="px-2 py-0.5 rounded bg-rose-500/20 text-rose-400 font-bold text-[10px]">
-                                    BANNED
-                                  </span>
-                                ) : player.isMuted ? (
-                                  <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-400 font-bold text-[10px]">
-                                    MUTED
-                                  </span>
-                                ) : (
-                                  <span className={`px-2 py-0.5 rounded font-bold text-[10px] ${player.online ? 'bg-emerald-500/20 text-emerald-400' : 'bg-slate-800 text-slate-500'}`}>
-                                    {player.online ? 'ONLINE' : 'OFFLINE'}
-                                  </span>
-                                )}
-                              </td>
+                            </tr>
+                          ) : (
+                            filteredPlayers.map((player) => (
+                              <tr key={player.playerId} className="hover:bg-slate-800/30 transition">
+                                <td className="py-3 px-4 font-bold text-white">
+                                  <PlayerNameBadge
+                                    name={player.displayName}
+                                    level={player.level}
+                                    isVip={player.isVip}
+                                    compact
+                                    nameClassName="font-extrabold"
+                                  />
+                                </td>
+                                <td className="py-3 px-3 font-mono text-cyan-400" dir="ltr">
+                                  {player.playerId}
+                                </td>
+                                <td className="py-3 px-3">
+                                  {player.deviceType === 'mobile' ? (
+                                    <span
+                                      data-testid={`player-device-${player.playerId}`}
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 font-bold text-[10px] whitespace-nowrap"
+                                    >
+                                      <Smartphone className="w-3 h-3 shrink-0" />
+                                      <span>
+                                        {isArabic ? 'هاتف' : 'Mobile'}
+                                        {player.deviceLabel ? ` · ${player.deviceLabel}` : ''}
+                                      </span>
+                                    </span>
+                                  ) : player.deviceType === 'pc' ? (
+                                    <span
+                                      data-testid={`player-device-${player.playerId}`}
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-500/15 border border-violet-500/30 text-violet-300 font-bold text-[10px] whitespace-nowrap"
+                                    >
+                                      <Monitor className="w-3 h-3 shrink-0" />
+                                      <span>
+                                        {isArabic ? 'كمبيوتر' : 'PC'}
+                                        {player.deviceLabel ? ` · ${player.deviceLabel}` : ''}
+                                      </span>
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-500 text-[10px]">
+                                      {isArabic ? 'سحابي' : 'Cloud'}
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-3 px-3 font-bold text-amber-400 tabular-nums">
+                                  Lv {player.level}
+                                </td>
+                                <td className="py-3 px-3 font-mono text-emerald-400 tabular-nums">
+                                  {(player.currency || 0).toLocaleString()}
+                                </td>
+                                <td className="py-3 px-3">
+                                  {player.isBanned ? (
+                                    <span className="px-2 py-0.5 rounded bg-rose-500/20 text-rose-400 font-bold text-[10px]">
+                                      BANNED
+                                    </span>
+                                  ) : player.isMuted ? (
+                                    <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-400 font-bold text-[10px]">
+                                      MUTED
+                                    </span>
+                                  ) : (
+                                    <span className={`px-2 py-0.5 rounded font-bold text-[10px] ${player.online ? 'bg-emerald-500/20 text-emerald-400' : 'bg-slate-800 text-slate-500'}`}>
+                                      {player.online ? (isArabic ? 'متصل' : 'ONLINE') : (isArabic ? 'غير متصل' : 'OFFLINE')}
+                                    </span>
+                                  )}
+                                </td>
                               <td className="py-3 px-4 text-end">
                                 <div className="inline-flex items-center gap-1.5 flex-wrap justify-end">
                                   <button
@@ -1099,8 +1229,9 @@ export const OwnerDashboardModal: React.FC<OwnerDashboardModalProps> = ({
                                   </button>
                                 </div>
                               </td>
-                            </tr>
-                          ))}
+                              </tr>
+                            ))
+                          )}
                         </tbody>
                       </table>
                     </div>

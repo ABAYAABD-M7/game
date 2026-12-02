@@ -1,6 +1,13 @@
 import React, { useState } from 'react';
-import { signInWithPopup, User as FirebaseUser } from 'firebase/auth';
-import { auth, ensureAuthPersistence, googleAuthProvider } from '../lib/firebase';
+import { signInWithPopup, signInWithRedirect, User as FirebaseUser } from 'firebase/auth';
+import {
+  auth,
+  ensureAuthPersistence,
+  FIREBASE_PROJECT_ID,
+  getFirebaseUserDisplayName,
+  googleAuthProvider,
+  isPopupFallbackErrorCode,
+} from '../lib/firebase';
 import { Language, translations } from '../locales/translations';
 import { sfx } from '../utils/audio';
 import { isStaticHostResponse, isWebKitPatternError, safeFetchJson } from '../utils/safeFetch';
@@ -10,7 +17,8 @@ import {
   resetLocalPasswordFallback,
   sanitizeAuthErrorMessage,
 } from '../utils/localAuthFallback';
-import { KeyRound, User, Mail, Check, Loader2, ShieldAlert, Lock, ArrowLeft } from 'lucide-react';
+import { KeyRound, User, Mail, Check, Loader2, ShieldAlert, Lock, ArrowLeft, Copy, ExternalLink } from 'lucide-react';
+import { detectClientDeviceInfo } from '../utils/socialAndMultiplayer';
 import logoImg from '../assets/images/portal_logo_1796078915660.jpg';
 
 export interface ServerAuthUser {
@@ -42,6 +50,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [googleLoading, setGoogleLoading] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [unauthorizedHost, setUnauthorizedHost] = useState<string | null>(null);
+  const [copiedDomain, setCopiedDomain] = useState(false);
 
   const [mode, setMode] = useState<'login' | 'forgot'>('login');
   const [email, setEmail] = useState('');
@@ -88,6 +98,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setLoading(true);
 
     try {
+      const deviceInfo = detectClientDeviceInfo();
       const result = await safeFetchJson<{
         ok?: boolean;
         token?: string;
@@ -96,7 +107,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       }>('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: cleanEmail, username: cleanUser, passcode: cleanPass }),
+        body: JSON.stringify({
+          email: cleanEmail,
+          username: cleanUser,
+          passcode: cleanPass,
+          deviceType: deviceInfo.deviceType,
+          deviceLabel: deviceInfo.deviceLabel,
+        }),
       });
 
       if (!result.ok || !result.data?.user) {
@@ -143,16 +160,19 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   };
 
   const handleGoogleLogin = async () => {
-    sfx.playClick();
     setError('');
     setNotice('');
+    setUnauthorizedHost(null);
     setGoogleLoading(true);
     try {
-      await ensureAuthPersistence();
-      const cred = await signInWithPopup(auth, googleAuthProvider);
+      // Trigger signInWithPopup synchronously inside the click handler (before any await)
+      // so Safari, iOS WebKit, and mobile browsers preserve the user gesture.
+      const popupPromise = signInWithPopup(auth, googleAuthProvider);
+      sfx.playClick();
+      const cred = await popupPromise;
+      ensureAuthPersistence().catch(() => {});
       const user = cred.user;
-      const displayName =
-        user.displayName || user.email?.split('@')[0] || `Player_${user.uid.slice(0, 6)}`;
+      const displayName = getFirebaseUserDisplayName(user);
       localStorage.setItem('ilyas_chat_username', displayName);
       if (user.email) {
         localStorage.setItem('ilyas_chat_email', user.email);
@@ -161,19 +181,47 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       sfx.playSuccess();
       onAuthenticate(displayName, user, null, null);
     } catch (err: unknown) {
-      sfx.playError();
       const code = (err as { code?: string })?.code || '';
+      const isInIframe = typeof window !== 'undefined' && window.self !== window.top;
+
+      // In standalone tabs / mobile WebViews, automatically fall back to redirect flow if popup is blocked
+      if (!isInIframe && isPopupFallbackErrorCode(code)) {
+        try {
+          await signInWithRedirect(auth, googleAuthProvider);
+          return;
+        } catch (redirectErr: unknown) {
+          const redirectCode = (redirectErr as { code?: string })?.code || '';
+          if (redirectCode === 'auth/unauthorized-domain' && typeof window !== 'undefined') {
+            setUnauthorizedHost(window.location.hostname);
+          }
+        }
+      }
+
+      sfx.playError();
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        setError(isArabic ? 'تم إلغاء نافذة تسجيل الدخول بـ Google.' : 'Google sign-in popup was closed.');
-      } else if (code === 'auth/unauthorized-domain') {
         setError(
           isArabic
-            ? 'هذا النطاق غير مضاف في Authorized domains داخل إعدادات Firebase Authentication.'
-            : 'This domain is not listed under Firebase Authentication Authorized domains.'
+            ? 'تم إغلاق نافذة تسجيل الدخول بـ Google قبل الإكمال.'
+            : 'Google sign-in window was closed before completing.'
+        );
+      } else if (code === 'auth/popup-blocked') {
+        setError(
+          isArabic
+            ? 'تم حظر النافذة المنبثقة لـ Google. يرجى السماح بالنوافذ المنبثقة أو استخدام البريد الإلكتروني أعلاه.'
+            : 'Google popup was blocked by your browser. Please allow popups or sign in with email above.'
+        );
+      } else if (code === 'auth/unauthorized-domain') {
+        const host = typeof window !== 'undefined' ? window.location.hostname : '';
+        setUnauthorizedHost(host || null);
+        setError(
+          isArabic
+            ? `النطاق الحالي (${host}) غير مضاف بعد في Authorized domains داخل Firebase Authentication.`
+            : `Current domain (${host}) is not listed under Firebase Authentication Authorized domains.`
         );
       } else {
         const msg = err instanceof Error ? err.message : String(err);
-        setError(isArabic ? `تعذر تسجيل الدخول بـ Google: ${msg}` : `Google sign-in failed: ${msg}`);
+        const safeMsg = sanitizeAuthErrorMessage(msg, isArabic);
+        setError(isArabic ? `تعذر تسجيل الدخول بـ Google: ${safeMsg}` : `Google sign-in failed: ${safeMsg}`);
       }
     } finally {
       setGoogleLoading(false);
@@ -329,9 +377,44 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             </p>
 
             {error && (
-              <div className="mb-4 p-3 bg-rose-500/20 border border-rose-500/40 rounded-2xl text-rose-400 text-xs font-bold text-center flex items-center justify-center gap-2">
-                <ShieldAlert className="w-4 h-4 shrink-0" />
-                <span>{error}</span>
+              <div className="mb-4 p-3 bg-rose-500/20 border border-rose-500/40 rounded-2xl text-rose-300 text-xs font-bold text-center space-y-2">
+                <div className="flex items-center justify-center gap-2">
+                  <ShieldAlert className="w-4 h-4 shrink-0 text-rose-400" />
+                  <span>{error}</span>
+                </div>
+                {unauthorizedHost && (
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(unauthorizedHost).catch(() => {});
+                        setCopiedDomain(true);
+                        setTimeout(() => setCopiedDomain(false), 2000);
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-slate-900/80 border border-rose-400/40 text-[11px] font-bold text-white hover:bg-slate-800 cursor-pointer"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>
+                        {copiedDomain
+                          ? isArabic
+                            ? 'تم النسخ!'
+                            : 'Copied!'
+                          : isArabic
+                          ? 'نسخ النطاق'
+                          : 'Copy Domain'}
+                      </span>
+                    </button>
+                    <a
+                      href={`https://console.firebase.google.com/project/${FIREBASE_PROJECT_ID}/authentication/settings`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-amber-500/20 border border-amber-400/50 text-[11px] font-bold text-amber-200 hover:bg-amber-500/30"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      <span>{isArabic ? 'فتح إعدادات Firebase' : 'Open Firebase Console'}</span>
+                    </a>
+                  </div>
+                )}
               </div>
             )}
 

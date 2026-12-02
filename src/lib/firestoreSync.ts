@@ -17,7 +17,7 @@ import { db, handleFirestoreError, OperationType } from './firebase';
 import { safeFetchJson } from '../utils/safeFetch';
 import { LeaderboardEntry } from '../utils/leaderboard';
 import { PhotoDescriptionEntry } from '../utils/personalGallery';
-import { derivePlayerId, isVipPlayer, makeDmThreadId } from '../utils/socialAndMultiplayer';
+import { PlayerSummary, derivePlayerId, isVipPlayer, makeDmThreadId } from '../utils/socialAndMultiplayer';
 import {
   CloudUserProfile,
   mergeCloudAndLocalProfile,
@@ -366,6 +366,34 @@ export async function fetchCloudGameProgress(
       };
     });
     return map;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function fetchCloudPlayerDirectory(): Promise<PlayerSummary[]> {
+  const path = 'playerDirectory';
+  try {
+    const q = query(collection(db, 'playerDirectory'), orderBy('updatedAt', 'desc'), limit(20));
+    const snap = await getDocs(q);
+    const list: PlayerSummary[] = [];
+    snap.forEach((docSnap) => {
+      const d = docSnap.data();
+      const playerId = String(d.playerId || docSnap.id);
+      const level = Math.max(1, Math.min(100, Number(d.level || 1)));
+      const updatedIso = timestampToIso(d.updatedAt);
+      list.push({
+        playerId,
+        uid: String(d.uid || playerId),
+        displayName: String(d.displayName || 'Player'),
+        level,
+        isVip: Boolean(d.isVip ?? isVipPlayer(level)),
+        avatarPhotoId: typeof d.avatarPhotoId === 'string' ? d.avatarPhotoId : undefined,
+        online: false,
+        lastSeenAt: updatedIso,
+      });
+    });
+    return list;
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }

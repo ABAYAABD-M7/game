@@ -4,6 +4,7 @@ import {
   browserLocalPersistence,
   browserPopupRedirectResolver,
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   indexedDBLocalPersistence,
   initializeAuth,
@@ -16,6 +17,7 @@ import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
 
 function createPersistentAuth(): Auth {
   if (typeof window === 'undefined') {
@@ -34,6 +36,36 @@ function createPersistentAuth(): Auth {
 export const auth = createPersistentAuth();
 export const googleAuthProvider = new GoogleAuthProvider();
 googleAuthProvider.setCustomParameters({ prompt: 'select_account' });
+
+export function getFirebaseUserDisplayName(user: User): string {
+  return (
+    user.displayName?.trim() ||
+    user.email?.split('@')[0]?.trim() ||
+    `Player_${user.uid.slice(0, 6)}`
+  );
+}
+
+export function isPopupFallbackErrorCode(code: string): boolean {
+  return (
+    code === 'auth/popup-blocked' ||
+    code === 'auth/operation-not-supported-in-this-environment' ||
+    code === 'auth/web-storage-unsupported'
+  );
+}
+
+export async function completeGoogleRedirectSignIn(): Promise<{
+  user: User | null;
+  errorCode: string | null;
+}> {
+  if (typeof window === 'undefined') return { user: null, errorCode: null };
+  try {
+    const result = await getRedirectResult(auth);
+    return { user: result?.user ?? null, errorCode: null };
+  } catch (err: unknown) {
+    const code = (err as { code?: string })?.code || 'auth/redirect-failed';
+    return { user: null, errorCode: code };
+  }
+}
 
 let persistencePromise: Promise<void> | null = null;
 

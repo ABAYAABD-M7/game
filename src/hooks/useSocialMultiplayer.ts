@@ -7,10 +7,12 @@ import {
   SocialChatMessage,
   derivePlayerId,
   deriveSafeUidFromName,
+  detectClientDeviceInfo,
   isVipPlayer,
 } from '../utils/socialAndMultiplayer';
 import { User as FirebaseUser } from 'firebase/auth';
 import { syncCloudDirectMessage } from '../lib/firestoreSync';
+import { safeFetchJson } from '../utils/safeFetch';
 
 export interface RemoteAudioPeer {
   playerId: string;
@@ -41,6 +43,7 @@ export function useSocialMultiplayer(params: {
       firebaseUser?.uid ||
       (currentUser ? deriveSafeUidFromName(cleanName) : 'user_guest_local');
     const playerId = derivePlayerId(uid);
+    const device = detectClientDeviceInfo();
     return {
       uid,
       playerId,
@@ -48,6 +51,8 @@ export function useSocialMultiplayer(params: {
       level: Math.max(1, Math.min(100, Math.floor(profileLevel || 1))),
       isVip: isVipPlayer(profileLevel || 1, vipExpiresAt),
       avatarPhotoId: avatarPhotoId || undefined,
+      deviceType: device.deviceType,
+      deviceLabel: device.deviceLabel,
     };
   }, [currentUser, firebaseUser?.uid, profileLevel, vipExpiresAt, avatarPhotoId]);
 
@@ -260,6 +265,8 @@ export function useSocialMultiplayer(params: {
             displayName: id.displayName,
             level: id.level,
             avatarPhotoId: id.avatarPhotoId,
+            deviceType: id.deviceType,
+            deviceLabel: id.deviceLabel,
           })
         );
       };
@@ -420,8 +427,33 @@ export function useSocialMultiplayer(params: {
       displayName: myIdentity.displayName,
       level: myIdentity.level,
       avatarPhotoId: myIdentity.avatarPhotoId,
+      deviceType: myIdentity.deviceType,
+      deviceLabel: myIdentity.deviceLabel,
     });
   }, [wsConnected, myIdentity, sendWs]);
+
+  // REST Presence heartbeat so real logged-in players (Mobile & PC) stay visible in Owner Dashboard
+  useEffect(() => {
+    if (!currentUser || typeof window === 'undefined') return;
+    const sendPresence = () => {
+      safeFetchJson('/api/social/presence', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          playerId: myIdentity.playerId,
+          uid: myIdentity.uid,
+          displayName: myIdentity.displayName,
+          level: myIdentity.level,
+          avatarPhotoId: myIdentity.avatarPhotoId,
+          deviceType: myIdentity.deviceType,
+          deviceLabel: myIdentity.deviceLabel,
+        }),
+      }).catch(() => {});
+    };
+    sendPresence();
+    const timer = window.setInterval(sendPresence, 25_000);
+    return () => window.clearInterval(timer);
+  }, [currentUser, myIdentity]);
 
   const sendGeneralMessage = useCallback(
     (text: string) => {

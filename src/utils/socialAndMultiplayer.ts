@@ -1,4 +1,5 @@
 export type OnlineGameType = 'xo' | 'trivia' | 'word';
+export type DeviceType = 'mobile' | 'pc';
 
 export interface PlayerSummary {
   playerId: string;
@@ -8,11 +9,61 @@ export interface PlayerSummary {
   isVip: boolean;
   avatarPhotoId?: string;
   online?: boolean;
+  deviceType?: DeviceType;
+  deviceLabel?: string;
+  lastSeenAt?: string;
   isBanned?: boolean;
   isMuted?: boolean;
   timeoutUntil?: number;
   currency?: number;
   isOwner?: boolean;
+}
+
+export function classifyDeviceInfo(
+  userAgent: string = '',
+  hintMobile?: boolean | null
+): { deviceType: DeviceType; deviceLabel: string } {
+  const ua = userAgent || '';
+  if (/iPhone/i.test(ua)) {
+    return { deviceType: 'mobile', deviceLabel: 'iPhone' };
+  }
+  if (/iPad/i.test(ua)) {
+    return { deviceType: 'mobile', deviceLabel: 'iPad' };
+  }
+  if (/Android/i.test(ua)) {
+    return { deviceType: 'mobile', deviceLabel: 'Android' };
+  }
+  if (/webOS|iPod|BlackBerry|IEMobile|Opera Mini|Mobile/i.test(ua) || hintMobile === true) {
+    return { deviceType: 'mobile', deviceLabel: 'Mobile' };
+  }
+  if (/Macintosh|Mac OS X/i.test(ua)) {
+    return { deviceType: 'pc', deviceLabel: 'Mac' };
+  }
+  if (/Windows/i.test(ua)) {
+    return { deviceType: 'pc', deviceLabel: 'Windows PC' };
+  }
+  if (/Linux|X11|CrOS/i.test(ua)) {
+    return { deviceType: 'pc', deviceLabel: 'Linux PC' };
+  }
+  return { deviceType: 'pc', deviceLabel: 'PC' };
+}
+
+export function detectClientDeviceInfo(): { deviceType: DeviceType; deviceLabel: string } {
+  if (typeof navigator === 'undefined') {
+    return { deviceType: 'pc', deviceLabel: 'PC' };
+  }
+  const nav = navigator as Navigator & { userAgentData?: { mobile?: boolean } };
+  const hintMobile = typeof nav.userAgentData?.mobile === 'boolean' ? nav.userAgentData.mobile : null;
+  const info = classifyDeviceInfo(nav.userAgent || '', hintMobile);
+  // Touch-only iPadOS sometimes reports Macintosh in UA
+  if (
+    info.deviceLabel === 'Mac' &&
+    typeof nav.maxTouchPoints === 'number' &&
+    nav.maxTouchPoints > 1
+  ) {
+    return { deviceType: 'mobile', deviceLabel: 'iPad' };
+  }
+  return info;
 }
 
 export interface SocialChatMessage {

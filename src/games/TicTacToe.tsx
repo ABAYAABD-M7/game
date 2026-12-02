@@ -2,12 +2,17 @@ import React, { useState, useEffect } from 'react';
 import { Language, translations } from '../locales/translations';
 import { sfx } from '../utils/audio';
 import { updateMissionProgress } from '../utils/missions';
-import { GamePowerUpProps } from '../utils/storeAndDifficulty';
+import {
+  GamePowerUpProps,
+  TURN_STEAL_COST,
+  TURN_STEAL_MAX_USES_24H,
+  formatCountdownHhMmSs,
+} from '../utils/storeAndDifficulty';
 import {
   MAX_GAME_LEVEL,
   calculateStageRewardPoints,
 } from '../utils/stageProgression';
-import { RotateCcw, Bot, Users, Trophy, Sparkles, Clock, ArrowRight, Wifi } from 'lucide-react';
+import { RotateCcw, Bot, Users, Trophy, Sparkles, Clock, ArrowRight, Wifi, Repeat, ShoppingBag } from 'lucide-react';
 
 interface TicTacToeProps extends GamePowerUpProps {
   lang: Language;
@@ -41,6 +46,11 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
   hintTick = 0,
   skipTick = 0,
   extraTimeTick = 0,
+  turnStealOwned = 0,
+  turnStealRemainingToday = TURN_STEAL_MAX_USES_24H,
+  turnStealResetMs = 0,
+  onExecuteTurnSteal,
+  onOpenStore,
   currentLevel = 1,
   onSelectStage,
 }) => {
@@ -61,6 +71,7 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
   const [aiCountdown, setAiCountdown] = useState<number>(3);
   const [isShaking, setIsShaking] = useState(false);
   const [hintCell, setHintCell] = useState<number | null>(null);
+  const [isStealingTurn, setIsStealingTurn] = useState<boolean>(false);
 
   useEffect(() => {
     const mapped = portalDifficulty === 'challenging' ? 'hard' : portalDifficulty;
@@ -74,6 +85,7 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
     setWinningLine(null);
     setHintCell(null);
     setIsAiThinking(false);
+    setIsStealingTurn(false);
   }, [currentLevel]);
 
   const triggerShakeEffect = () => {
@@ -200,7 +212,7 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
   }, [extraTimeTick, isAiThinking]);
 
   useEffect(() => {
-    if (gameMode === 'pve' && !isXNext && !winner && !isTimeFrozen) {
+    if (gameMode === 'pve' && !isXNext && !winner && !isTimeFrozen && !isStealingTurn) {
       const thinkSeconds = difficulty === 'easy' ? 1 : difficulty === 'medium' ? 2 : 3;
       setIsAiThinking(true);
       setAiCountdown(thinkSeconds);
@@ -259,20 +271,10 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
       };
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isXNext, gameMode, winner, isTimeFrozen, difficulty, currentLevel]);
+  }, [isXNext, gameMode, winner, isTimeFrozen, isStealingTurn, difficulty, currentLevel]);
 
-  const handleCellClick = (index: number) => {
-    if (board[index] !== null || winner !== null) return;
-    if (gameMode === 'pve' && !isXNext) return;
-
-    const newBoard = [...board];
-    const currentPlayer = isXNext ? 'X' : 'O';
-    newBoard[index] = currentPlayer;
-    setBoard(newBoard);
-    setHintCell(null);
-    sfx.playClick();
-
-    const result = checkWinner(newBoard);
+  const finalizeBoardAfterPlacement = (nextBoard: Player[], returnTurnToX: boolean) => {
+    const result = checkWinner(nextBoard);
     if (result) {
       setWinner(result.winner);
       setWinningLine(result.line);
@@ -300,8 +302,90 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
         if (onGameWin) onGameWin('draw', 0);
       }
     } else {
-      setIsXNext(!isXNext);
+      setIsXNext(returnTurnToX);
     }
+  };
+
+  const handleArmTurnSteal = () => {
+    if (winner !== null) return;
+    if (turnStealRemainingToday <= 0) {
+      sfx.playError();
+      onToast?.({
+        type: 'info',
+        titleEn: '24-Hour Limit Reached',
+        titleAr: 'تم استنفاد الحد اليومي (2/2)',
+        descEn: 'Turn Steal can only be used 2 times every 24 hours.',
+        descAr: 'يمكن استخدام سرقة الدور مرتين فقط كل 24 ساعة.',
+      });
+      return;
+    }
+    if (turnStealOwned <= 0) {
+      sfx.playClick();
+      onOpenStore?.();
+      return;
+    }
+    sfx.playButtonSound2();
+    setIsAiThinking(false);
+    setIsStealingTurn(true);
+  };
+
+  const handleCellClick = (index: number) => {
+    if (board[index] !== null || winner !== null) return;
+
+    // Executing Turn Steal: Player hijacks opponent's turn and places opponent's mark ('O' vs AI, or opposing mark in PvP)
+    if (isStealingTurn) {
+      const execRes = onExecuteTurnSteal ? onExecuteTurnSteal() : { ok: true };
+      if (!execRes.ok) {
+        setIsStealingTurn(false);
+        sfx.playError();
+        onToast?.({
+          type: 'info',
+          titleEn: execRes.reason === 'daily_limit' ? '24h Usage Limit Reached' : 'No Turn Steal Owned',
+          titleAr: execRes.reason === 'daily_limit' ? 'وصلت للحد الأقصى كل 24 ساعة' : 'لا تملك سرقة الدور',
+          descEn:
+            execRes.reason === 'daily_limit'
+              ? 'Maximum 2 uses per 24-hour cycle.'
+              : 'Purchase Turn Steal in the Store for 5,000 pts.',
+          descAr:
+            execRes.reason === 'daily_limit'
+              ? 'الحد الأقصى هو مرتان كل 24 ساعة.'
+              : 'اشترِ سرقة الدور من المتجر مقابل 5,000 نقطة.',
+        });
+        return;
+      }
+
+      const stolenMark: 'X' | 'O' = gameMode === 'pve' ? 'O' : isXNext ? 'O' : 'X';
+      const newBoard = [...board];
+      newBoard[index] = stolenMark;
+      setBoard(newBoard);
+      setHintCell(null);
+      setIsStealingTurn(false);
+      sfx.playSuccess();
+      triggerShakeEffect();
+
+      onToast?.({
+        type: 'steal',
+        titleEn: `Turn Stolen! Placed '${stolenMark}'`,
+        titleAr: `تمت سرقة الدور! تم وضع '${stolenMark}'`,
+        descEn: 'You seized your opponent’s turn and chose their placement.',
+        descAr: 'استوليت على دور خصمك ووضعت علامته حيث أردت.',
+      });
+
+      // Return turn cleanly to Player X in PvE, or keep active player turn
+      finalizeBoardAfterPlacement(newBoard, gameMode === 'pve' ? true : isXNext);
+      return;
+    }
+
+    if (gameMode === 'pve' && !isXNext) return;
+
+    const newBoard = [...board];
+    const currentPlayer = isXNext ? 'X' : 'O';
+    newBoard[index] = currentPlayer;
+    setBoard(newBoard);
+    setHintCell(null);
+    sfx.playClick();
+
+    finalizeBoardAfterPlacement(newBoard, !isXNext);
   };
 
   const resetGame = () => {
@@ -312,6 +396,7 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
     setWinningLine(null);
     setHintCell(null);
     setIsAiThinking(false);
+    setIsStealingTurn(false);
   };
 
   const cardBg = theme === 'light' ? 'bg-white border-slate-200 text-slate-800' : 'bg-slate-900/90 border-slate-800 text-slate-100';
@@ -319,7 +404,7 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
   return (
     <div className={`max-w-4xl mx-auto px-4 py-8 transition-transform duration-300 ${isShaking ? 'animate-subtle-shake' : ''}`}>
       <div className={`${cardBg} border rounded-3xl p-6 sm:p-8 shadow-2xl backdrop-blur-xl`}>
-        <div className="flex flex-col md:flex-row items-center justify-between gap-6 mb-8">
+        <div className="flex flex-col md:flex-row items-center justify-between gap-6 mb-6">
           <div>
             <h2 className="text-2xl sm:text-3xl font-extrabold text-amber-500 flex items-center gap-3">
               <Sparkles className="w-7 h-7 text-orange-500" />
@@ -368,8 +453,99 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
           </div>
         </div>
 
+        {/* Turn Steal Tactical Control Panel (5,000 pts, Max 2 / 24h) */}
+        <div
+          data-testid="xo-turn-steal-panel"
+          className={`mb-6 p-3.5 sm:p-4 rounded-2xl border flex flex-wrap items-center justify-between gap-3 ${
+            isStealingTurn
+              ? 'bg-violet-500/20 border-violet-400 text-violet-100'
+              : theme === 'light'
+              ? 'bg-amber-50 border-amber-200 text-slate-800'
+              : 'bg-slate-950/75 border-amber-500/30 text-slate-200'
+          }`}
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-amber-500/20 border border-amber-500/40 flex items-center justify-center text-amber-400 shrink-0">
+              <Repeat className="w-4 h-4" />
+            </div>
+            <div className="text-xs">
+              <div className="font-black flex flex-wrap items-center gap-2">
+                <span>{isAr ? 'قدرة سرقة الدور (Turn Steal)' : 'Turn Steal Ability'}</span>
+                <span className="font-mono tabular-nums text-amber-400" dir="ltr">
+                  {TURN_STEAL_COST.toLocaleString()} {isAr ? 'نقطة' : 'pts'}
+                </span>
+                <span className="text-slate-500">·</span>
+                <span data-testid="xo-turn-steal-daily-remaining" className="font-mono tabular-nums text-cyan-400" dir="ltr">
+                  {turnStealRemainingToday}/{TURN_STEAL_MAX_USES_24H} (24h)
+                </span>
+                <span className="text-slate-500">·</span>
+                <span data-testid="xo-turn-steal-owned" className="font-mono tabular-nums text-emerald-400" dir="ltr">
+                  {isAr ? `المملوك: ${turnStealOwned}` : `Owned: ${turnStealOwned}`}
+                </span>
+              </div>
+              <p className={`text-[11px] mt-0.5 ${isStealingTurn ? 'text-violet-200 font-bold' : 'text-slate-400'}`}>
+                {isStealingTurn
+                  ? isAr
+                    ? "سرقة الدور مفعّلة! اضغط على أي خانة فارغة لوضع علامة الخصم 'O' مكانها."
+                    : "TURN STEAL ACTIVE! Click any empty cell to place opponent's 'O' mark there."
+                  : isAr
+                  ? 'استولِ على دور خصمك وضع علامته في المكان الذي تختاره (حد أقصى مرتين كل 24 ساعة).'
+                  : "Hijack your opponent's turn and place their mark anywhere you choose (max 2 times per 24h)."}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {isStealingTurn ? (
+              <button
+                type="button"
+                data-testid="xo-cancel-turn-steal-btn"
+                onClick={() => setIsStealingTurn(false)}
+                className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs transition cursor-pointer"
+              >
+                {isAr ? 'إلغاء' : 'Cancel'}
+              </button>
+            ) : turnStealRemainingToday <= 0 ? (
+              <span
+                data-testid="xo-turn-steal-cooldown"
+                dir="ltr"
+                className="px-3 py-2 rounded-xl bg-rose-500/15 border border-rose-500/35 text-rose-300 font-mono tabular-nums text-xs font-bold"
+              >
+                {isAr ? 'متجدد خلال ' : 'Reset in '}
+                {formatCountdownHhMmSs(Math.ceil(turnStealResetMs / 1000))}
+              </span>
+            ) : turnStealOwned > 0 ? (
+              <button
+                type="button"
+                data-testid="xo-use-turn-steal-btn"
+                disabled={winner !== null || board.every((c) => c !== null)}
+                onClick={handleArmTurnSteal}
+                className="px-4 py-2 rounded-xl bg-gradient-to-r from-violet-500 to-amber-500 hover:from-violet-400 hover:to-amber-400 disabled:opacity-45 text-slate-950 font-black text-xs inline-flex items-center gap-1.5 shadow-md transition cursor-pointer"
+              >
+                <Repeat className="w-3.5 h-3.5" />
+                <span>{isAr ? 'سرقة دور الخصم الآن' : 'Steal Turn Now'}</span>
+              </button>
+            ) : (
+              onOpenStore && (
+                <button
+                  type="button"
+                  data-testid="xo-buy-turn-steal-btn"
+                  onClick={() => {
+                    sfx.playClick();
+                    onOpenStore();
+                  }}
+                  className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs inline-flex items-center gap-1.5 transition cursor-pointer"
+                >
+                  <ShoppingBag className="w-3.5 h-3.5" />
+                  <span>{isAr ? 'شراء من المتجر (5,000)' : 'Buy in Store (5,000)'}</span>
+                </button>
+              )
+            )}
+          </div>
+        </div>
+
         {gameMode === 'pve' && (
-          <div className={`flex items-center justify-center gap-3 mb-8 ${theme === 'light' ? 'bg-slate-100 border-slate-300' : 'bg-slate-950/50 border-slate-800'} p-3 rounded-2xl border`}>
+          <div className={`flex items-center justify-center gap-3 mb-6 ${theme === 'light' ? 'bg-slate-100 border-slate-300' : 'bg-slate-950/50 border-slate-800'} p-3 rounded-2xl border`}>
             <span className={`text-xs font-semibold ${theme === 'light' ? 'text-slate-600' : 'text-slate-400'}`}>{t.xo.difficulty}:</span>
             {(['easy', 'medium', 'hard'] as const).map((diff) => (
               <button
@@ -388,7 +564,7 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
         )}
 
         {/* Scoreboard */}
-        <div className="grid grid-cols-3 gap-4 mb-8 text-center">
+        <div className="grid grid-cols-3 gap-4 mb-6 text-center">
           <div className={`${theme === 'light' ? 'bg-slate-100 border-slate-300' : 'bg-slate-950/80 border-slate-800'} border p-4 rounded-2xl`}>
             <div className="text-amber-500 font-bold text-sm sm:text-base">{t.xo.playerX}</div>
             <div className={`text-2xl sm:text-3xl font-black ${theme === 'light' ? 'text-slate-900' : 'text-white'} mt-1`}>{scores.X}</div>
@@ -418,8 +594,20 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
                   : `Stage ${currentLevel} Cleared! (+${stageReward} pts)`
                 : `${gameMode === 'pve' ? t.xo.aiPlayer : t.xo.playerO} ${t.xo.win}`}
             </div>
+          ) : isStealingTurn ? (
+            <div
+              data-testid="xo-stealing-banner"
+              className="inline-flex items-center gap-2 bg-violet-500/20 border border-violet-400 text-violet-300 px-6 py-2.5 rounded-2xl font-black text-sm sm:text-base"
+            >
+              <Repeat className="w-4 h-4" />
+              <span>
+                {isAr
+                  ? "سرقة الدور: اختر خانة لوضع 'O' للخصم!"
+                  : "TURN STEAL: Choose where opponent places 'O'!"}
+              </span>
+            </div>
           ) : isAiThinking ? (
-            <div className="inline-flex items-center gap-3 bg-amber-500/15 border border-amber-500/40 text-amber-500 px-6 py-3 rounded-2xl font-bold text-sm sm:text-base animate-pulse">
+            <div className="inline-flex items-center gap-3 bg-amber-500/15 border border-amber-500/40 text-amber-500 px-6 py-3 rounded-2xl font-bold text-sm sm:text-base">
               <Clock className="w-5 h-5 text-amber-500 animate-spin" />
               <span>
                 {lang === 'ar'
@@ -442,14 +630,18 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
           {board.map((cell, idx) => {
             const isWinningCell = winningLine?.includes(idx);
             const isHinted = hintCell === idx && cell === null;
+            const disabled = cell !== null || winner !== null || (!isStealingTurn && isAiThinking);
             return (
               <button
                 key={idx}
-                disabled={cell !== null || winner !== null || isAiThinking}
+                data-testid={`xo-cell-${idx}`}
+                disabled={disabled}
                 onClick={() => handleCellClick(idx)}
                 className={`flex items-center justify-center text-4xl sm:text-6xl font-black rounded-2xl border transition transform active:scale-95 ${
                   isWinningCell
                     ? 'bg-amber-500 text-slate-950 border-amber-400 shadow-xl shadow-amber-500/30 scale-105'
+                    : isStealingTurn && cell === null
+                    ? 'bg-violet-500/15 border-violet-400 hover:bg-violet-500/30 text-violet-300 cursor-pointer'
                     : isHinted
                     ? 'bg-emerald-500/20 border-emerald-400 text-emerald-400 ring-2 ring-emerald-400/60'
                     : cell === 'X'
@@ -489,4 +681,3 @@ export const TicTacToe: React.FC<TicTacToeProps> = ({
     </div>
   );
 };
-

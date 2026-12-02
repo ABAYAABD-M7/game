@@ -5,6 +5,7 @@ import {
   FastForward,
   Clock,
   Snowflake,
+  Shield,
   Zap,
   Coins,
   Gauge,
@@ -42,11 +43,13 @@ interface InGameCommandBarProps {
   freezeRemainingSeconds: number;
   onUsePowerUp: (itemId: Exclude<PowerUpId, 'doublePoints'>) => void;
   onOpenStore: () => void;
+  activeGameId?: string | null;
   currentLevel?: number;
   unlockedLevel?: number;
   gameXp?: number;
   gameLevel?: number;
   onSelectStage?: (level: number) => void;
+  onUseStageSkips?: () => void;
   network: {
     isOnline: boolean;
     pingMs: number | null;
@@ -65,11 +68,13 @@ export const InGameCommandBar: React.FC<InGameCommandBarProps> = ({
   freezeRemainingSeconds,
   onUsePowerUp,
   onOpenStore,
+  activeGameId,
   currentLevel = 1,
   unlockedLevel = 1,
   gameXp = 0,
   gameLevel = 1,
   onSelectStage,
+  onUseStageSkips,
   network,
 }) => {
   const isAr = lang === 'ar';
@@ -80,7 +85,7 @@ export const InGameCommandBar: React.FC<InGameCommandBarProps> = ({
   const stageTier = getStageTier(currentLevel);
 
   const powerButtons: Array<{
-    id: Exclude<PowerUpId, 'doublePoints'>;
+    id: Exclude<PowerUpId, 'doublePoints' | 'turnSteal'>;
     labelEn: string;
     labelAr: string;
     icon: React.ReactNode;
@@ -114,6 +119,17 @@ export const InGameCommandBar: React.FC<InGameCommandBarProps> = ({
       icon: <Snowflake className="w-3.5 h-3.5 text-sky-300" />,
       count: storeState.inventory.freezeTime,
     },
+    ...(activeGameId === 'stealth'
+      ? [
+          {
+            id: 'shadowShield' as const,
+            labelEn: 'Shield 3s',
+            labelAr: 'درع 3ث',
+            icon: <Shield className="w-3.5 h-3.5 text-violet-400" />,
+            count: storeState.inventory.shadowShield ?? 0,
+          },
+        ]
+      : []),
   ];
 
   const renderStageRange = (start: number, end: number) => {
@@ -396,6 +412,35 @@ export const InGameCommandBar: React.FC<InGameCommandBarProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            {(storeState.stageSkips ?? 0) > 0 && onUseStageSkips && unlockedLevel < MAX_GAME_LEVEL && (
+              <div className="mb-4 p-3.5 rounded-2xl border border-emerald-500/40 bg-emerald-500/10 flex flex-wrap items-center justify-between gap-3">
+                <div className="text-xs">
+                  <div className="font-black text-emerald-400">
+                    {isAr
+                      ? `لديك ${storeState.stageSkips} تخطي مراحل متاح!`
+                      : `You have ${storeState.stageSkips} Stage Skip(s) available!`}
+                  </div>
+                  <div className="text-slate-400 mt-0.5">
+                    {isAr
+                      ? 'تخطى المرحلة الحالية وافتح المرحلة التالية فوراً.'
+                      : 'Advance and unlock the next stage immediately.'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid="use-stage-skip-btn"
+                  onClick={() => {
+                    sfx.playSuccess();
+                    onUseStageSkips();
+                  }}
+                  className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs inline-flex items-center gap-1.5 transition cursor-pointer"
+                >
+                  <FastForward className="w-3.5 h-3.5" />
+                  <span>{isAr ? 'استخدام تخطي مرحلة' : 'Use 1 Stage Skip'}</span>
+                </button>
+              </div>
+            )}
 
             <div className="space-y-5">
               <div>

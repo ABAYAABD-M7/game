@@ -25,6 +25,7 @@ import {
   getGameXpSnapshot,
   mergeHighScoreUpdate,
   getRecentGamesList,
+  skipArcadeStages,
 } from './arcadeProgress';
 import {
   MAX_GAME_LEVEL,
@@ -40,7 +41,8 @@ import {
   getStageDifficultyParams,
   getXpThresholdForLevel,
 } from './stageProgression';
-import { evaluateProfileProgress } from './missions';
+import { evaluateProfileProgress, mergeCloudUserProgress } from './missions';
+import { mergeCloudAndLocalProfile } from './profileMerge';
 import {
   MAX_GALLERY_PHOTOS,
   MAX_PHOTO_DESC_LENGTH,
@@ -81,20 +83,33 @@ import {
 import {
   POWER_UP_CATALOG,
   DIFFICULTY_CONFIGS,
+  SHADOW_SHIELD_DURATION_MS,
+  TURN_STEAL_COST,
+  TURN_STEAL_MAX_USES_24H,
+  TURN_STEAL_WINDOW_MS,
   createDefaultStoreState,
   purchasePowerUp,
   consumePowerUp,
   earnStorePoints,
   earnStageStorePoints,
   getScoreMultiplier,
+  getTurnStealRemainingUses,
+  getTurnStealNextResetMs,
+  hasTimedVipAccess,
   isMaintenanceWindow,
   getMaintenanceStatus,
   classifyPingQuality,
   formatCountdownMmSs,
+  formatCountdownHhMmSs,
 } from './storeAndDifficulty';
 import {
   DAILY_LOGIN_BONUS_POINTS,
+  DAY_FOUR_CUSTOM_FEATURES,
+  SEVEN_DAY_REWARDS,
   createDefaultDailyStreak,
+  createDefaultSevenDayRewardState,
+  getSevenDayStatus,
+  claimSevenDayReward,
   calculateStreakRewardPoints,
   getEffectiveStreak,
   recordDailyLogin,
@@ -109,6 +124,24 @@ import {
   checkTicTacToeWinner,
 } from './socialAndMultiplayer';
 import { SocialMultiplayerHub } from '../server/socialHub';
+import {
+  SESSION_COOKIE_NAME,
+  ServerAuthStore,
+  buildSessionCookieHeader,
+  parseCookieHeader,
+  signSessionToken,
+  verifySessionToken,
+} from '../server/authStore';
+import { isStaticHostResponse, isWebKitPatternError } from './safeFetch';
+import {
+  loginOrRegisterLocalFallback,
+  requestLocalRecoveryFallback,
+  resetLocalPasswordFallback,
+  sanitizeAuthErrorMessage,
+} from './localAuthFallback';
+import os from 'os';
+import path from 'path';
+import fs from 'fs';
 
 test('validateChatPayload rejects empty messages and accepts valid multi-turn payloads', () => {
   const invalid = validateChatPayload({ model: 'gemini-4-hydrogen', message: '   ' });
@@ -393,7 +426,11 @@ test('in-game store enforces exact power-up pricing, balance deduction, inventor
   assert.equal(prices.freezeTime, 750);
   assert.equal(prices.doublePoints, 2500);
 
-  let state = { ...createDefaultStoreState(), walletPoints: 4000, inventory: { hint: 0, skip: 0, extraTime: 0, freezeTime: 0 } };
+  let state = {
+    ...createDefaultStoreState(),
+    walletPoints: 4000,
+    inventory: { hint: 0, skip: 0, extraTime: 0, freezeTime: 0, shadowShield: 0, turnSteal: 0 },
+  };
   const now = 1_700_000_000_000;
 
   // Buy Hint (1000)
@@ -855,3 +892,381 @@ test('audit logs system records actions, filters by query/action/severity, expor
   assert.equal(lvlRes.newLevel, 100);
   assert.equal(hub.lookupPlayerById(target.playerId)?.isVip, true);
 });
+
+test('Shadow Shield costs 1,500 pts with 3s duration and XO Turn Steal costs 5,000 pts capped at 2 uses per 24h cycle', () => {
+  assert.equal(SHADOW_SHIELD_DURATION_MS, 3000);
+  assert.equal(TURN_STEAL_COST, 5000);
+  assert.equal(TURN_STEAL_MAX_USES_24H, 2);
+
+  const prices = Object.fromEntries(POWER_UP_CATALOG.map((p) => [p.id, p.cost]));
+  assert.equal(prices.shadowShield, 1500);
+  assert.equal(prices.turnSteal, 5000);
+
+  const now = 1_700_000_000_000;
+  let state = {
+    ...createDefaultStoreState(),
+    walletPoints: 20000,
+    inventory: { hint: 0, skip: 0, extraTime: 0, freezeTime: 0, shadowShield: 0, turnSteal: 0 },
+  };
+
+  // Purchase & consume 3s Shadow Shield
+  const buyShield = purchasePowerUp(state, 'shadowShield', now);
+  assert.equal(buyShield.ok, true);
+  assert.equal(buyShield.nextState.walletPoints, 18500);
+  assert.equal(buyShield.nextState.inventory.shadowShield, 1);
+  const useShield = consumePowerUp(buyShield.nextState, 'shadowShield', now);
+  assert.equal(useShield.ok, true);
+  assert.equal(useShield.nextState.inventory.shadowShield, 0);
+
+  // Purchase 3 Turn Steal charges at exact 5,000 pts each
+  state = useShield.nextState;
+  for (let i = 0; i < 3; i++) {
+    const res = purchasePowerUp(state, 'turnSteal', now);
+    assert.equal(res.ok, true);
+    state = res.nextState;
+  }
+  assert.equal(state.walletPoints, 3500); // 18500 - 15000
+  assert.equal(state.inventory.turnSteal, 3);
+  assert.equal(getTurnStealRemainingUses(state, now), 2);
+
+  // Use 1 at T=0
+  const u1 = consumePowerUp(state, 'turnSteal', now);
+  assert.equal(u1.ok, true);
+  assert.equal(u1.nextState.inventory.turnSteal, 2);
+  assert.equal(getTurnStealRemainingUses(u1.nextState, now), 1);
+
+  // Use 2 at T+1h
+  const u2 = consumePowerUp(u1.nextState, 'turnSteal', now + 3_600_000);
+  assert.equal(u2.ok, true);
+  assert.equal(u2.nextState.inventory.turnSteal, 1);
+  assert.equal(getTurnStealRemainingUses(u2.nextState, now + 3_600_000), 0);
+
+  // Use 3 at T+2h MUST be rejected due to strict 2-per-24h cap (and inventory preserved)
+  const u3Blocked = consumePowerUp(u2.nextState, 'turnSteal', now + 7_200_000);
+  assert.equal(u3Blocked.ok, false);
+  assert.equal(u3Blocked.reason, 'daily_limit');
+  assert.equal(u3Blocked.nextState.inventory.turnSteal, 1);
+  const resetMs = getTurnStealNextResetMs(u2.nextState, now + 7_200_000);
+  assert.equal(resetMs, TURN_STEAL_WINDOW_MS - 7_200_000);
+  assert.equal(formatCountdownHhMmSs(Math.ceil(resetMs / 1000)), '22:00:00');
+
+  // After oldest activation ages past 24h, 1 slot frees up
+  const afterWindow = now + TURN_STEAL_WINDOW_MS + 1;
+  assert.equal(getTurnStealRemainingUses(u2.nextState, afterWindow), 1);
+  const u3Allowed = consumePowerUp(u2.nextState, 'turnSteal', afterWindow);
+  assert.equal(u3Allowed.ok, true);
+  assert.equal(u3Allowed.nextState.inventory.turnSteal, 0);
+});
+
+test('7-day daily login rewards deliver exact Day 1..7 progression, stage skips, custom feature, timed VIP & 500 XP', () => {
+  assert.equal(SEVEN_DAY_REWARDS.length, 7);
+  let state = createDefaultSevenDayRewardState();
+
+  // Day 1: 1,000 coins
+  const d1 = claimSevenDayReward(state, '2026-12-01');
+  assert.equal(d1.ok, true);
+  assert.equal(d1.claimedDay, 1);
+  assert.equal(d1.coinsAwarded, 1000);
+  state = d1.nextState;
+
+  // Duplicate claim on same day is blocked
+  const d1Dup = claimSevenDayReward(state, '2026-12-01');
+  assert.equal(d1Dup.ok, false);
+
+  // Day 2: Skip 2 stages + verify skipArcadeStages unlocks +2
+  const d2 = claimSevenDayReward(state, '2026-12-02');
+  assert.equal(d2.ok, true);
+  assert.equal(d2.claimedDay, 2);
+  assert.equal(d2.stageSkipsAwarded, 2);
+  const arc0 = createDefaultArcadeProgress();
+  const skipped = skipArcadeStages(arc0, 'stealth', d2.stageSkipsAwarded);
+  assert.equal(skipped.previousUnlocked, 1);
+  assert.equal(skipped.newUnlocked, 3);
+  assert.equal(skipped.stagesSkipped, 2);
+  state = d2.nextState;
+
+  // Day 3: 2,000 coins
+  const d3 = claimSevenDayReward(state, '2026-12-03');
+  assert.equal(d3.claimedDay, 3);
+  assert.equal(d3.coinsAwarded, 2000);
+  state = d3.nextState;
+
+  // Day 4: Custom feature selection
+  const chosenFeature = DAY_FOUR_CUSTOM_FEATURES[1]; // coin_boost_stash (+1500 coins)
+  const d4 = claimSevenDayReward(state, '2026-12-04', { customFeatureId: chosenFeature.id });
+  assert.equal(d4.claimedDay, 4);
+  assert.equal(d4.customFeature?.id, chosenFeature.id);
+  assert.equal(d4.nextState.selectedCustomFeature, chosenFeature.id);
+  state = d4.nextState;
+
+  // Day 5: 3,000 coins
+  const d5 = claimSevenDayReward(state, '2026-12-05');
+  assert.equal(d5.claimedDay, 5);
+  assert.equal(d5.coinsAwarded, 3000);
+  state = d5.nextState;
+
+  // Day 6: 1-day VIP access (and verifies timed VIP recognition)
+  const d6 = claimSevenDayReward(state, '2026-12-06');
+  assert.equal(d6.claimedDay, 6);
+  assert.equal(d6.vipDaysAwarded, 1);
+  const baseNow = 1_700_000_000_000;
+  const storeAfterDay6 = { ...createDefaultStoreState(), vipExpiresAt: baseNow + d6.vipDaysAwarded * 86_400_000 };
+  assert.equal(hasTimedVipAccess(storeAfterDay6, baseNow + 1000), true);
+  assert.equal(isVipPlayer(1, storeAfterDay6.vipExpiresAt, baseNow + 1000), true);
+  assert.equal(isVipPlayer(1, storeAfterDay6.vipExpiresAt, baseNow + 86_400_001), false);
+  state = d6.nextState;
+
+  // Day 7: 5,000 coins + 3-day VIP + 500 XP
+  const d7 = claimSevenDayReward(state, '2026-12-07');
+  assert.equal(d7.claimedDay, 7);
+  assert.equal(d7.coinsAwarded, 5000);
+  assert.equal(d7.vipDaysAwarded, 3);
+  assert.equal(d7.xpAwarded, 500);
+  assert.equal(d7.nextState.totalCyclesCompleted, 1);
+  state = d7.nextState;
+
+  // Next day begins new 7-day cycle at Day 1
+  const statusNext = getSevenDayStatus(state, '2026-12-08');
+  assert.equal(statusNext.canClaimToday, true);
+  assert.equal(statusNext.nextClaimDay, 1);
+});
+
+test('ServerAuthStore enforces password hashes, HMAC session tokens, cookies, and recovery code resets', () => {
+  const store = new ServerAuthStore();
+  const now = 1_700_000_000_000;
+
+  // Register new account
+  const reg = store.loginOrRegister({
+    email: 'IlyasUser@Example.com',
+    username: 'Ilyasazaghmi',
+    passcode: 'secret1234',
+    nowMs: now,
+  });
+  assert.equal(reg.ok, true);
+  if (!reg.ok) return;
+  assert.equal(reg.isNewAccount, true);
+  assert.equal(reg.account.email, 'ilyasuser@example.com');
+  assert.equal(reg.account.displayName, 'Ilyasazaghmi');
+
+  // Wrong password rejected with 401
+  const wrong = store.loginOrRegister({
+    email: 'ilyasuser@example.com',
+    username: 'Ilyasazaghmi',
+    passcode: 'wrongpass',
+    nowMs: now + 1000,
+  });
+  assert.equal(wrong.ok, false);
+  if (!wrong.ok) assert.equal(wrong.status, 401);
+
+  // Correct password succeeds across another device login
+  const right = store.loginOrRegister({
+    email: 'ilyasuser@example.com',
+    username: 'Ilyasazaghmi',
+    passcode: 'secret1234',
+    nowMs: now + 2000,
+  });
+  assert.equal(right.ok, true);
+  if (!right.ok) return;
+  assert.equal(right.isNewAccount, false);
+
+  // HMAC token signs, serializes into Partitioned cookie, parses back, and verifies cleanly
+  const token = signSessionToken({
+    uid: right.account.uid,
+    playerId: right.account.playerId,
+    email: right.account.email,
+    displayName: right.account.displayName,
+  }, now);
+  const cookieHeader = buildSessionCookieHeader(token, true);
+  assert.ok(cookieHeader.includes(`${SESSION_COOKIE_NAME}=`));
+  assert.ok(cookieHeader.includes('SameSite=None'));
+  assert.ok(cookieHeader.includes('Partitioned'));
+
+  const parsedCookies = parseCookieHeader(cookieHeader.split(';')[0]);
+  const verified = verifySessionToken(parsedCookies[SESSION_COOKIE_NAME], now + 5000);
+  assert.ok(verified);
+  assert.equal(verified?.uid, right.account.uid);
+  assert.equal(verified?.email, 'ilyasuser@example.com');
+
+  // Tampered token rejected
+  assert.equal(verifySessionToken(`${token}tamper`, now + 5000), null);
+
+  // Password reset request + verification + new password login
+  const reqReset = store.requestPasswordReset('ilyasuser@example.com', now + 6000);
+  assert.equal(reqReset.ok, true);
+  if (!reqReset.ok) return;
+
+  const badCode = store.resetPassword({
+    email: 'ilyasuser@example.com',
+    code: '000000',
+    newPasscode: 'newpass999',
+    nowMs: now + 7000,
+  });
+  assert.equal(badCode.ok, false);
+
+  const okReset = store.resetPassword({
+    email: 'ilyasuser@example.com',
+    code: reqReset.code,
+    newPasscode: 'newpass999',
+    nowMs: now + 8000,
+  });
+  assert.equal(okReset.ok, true);
+
+  const loginNewPass = store.loginOrRegister({
+    email: 'ilyasuser@example.com',
+    username: 'Ilyasazaghmi',
+    passcode: 'newpass999',
+    nowMs: now + 9000,
+  });
+  assert.equal(loginNewPass.ok, true);
+});
+
+test('mergeCloudAndLocalProfile restores cloud profile on device switch without overwriting higher cloud state', () => {
+  // Fresh device (empty localStorage) signs into existing VIP Level 100 cloud account
+  const freshDeviceMerged = mergeCloudAndLocalProfile(
+    {
+      uid: 'uid_abc',
+      totalXp: 9_999_999,
+      level: 100,
+      isVip: true,
+      played: 42,
+      wins: 30,
+      avatarPhotoId: 'photo_012',
+    },
+    {
+      played: 0,
+      wins: 0,
+      totalXp: 0,
+      level: 1,
+      avatarPhotoId: '',
+    }
+  );
+  assert.equal(freshDeviceMerged.totalXp, 9_999_999);
+  assert.equal(freshDeviceMerged.level, 100);
+  assert.equal(freshDeviceMerged.isVip, true);
+  assert.equal(freshDeviceMerged.played, 42);
+  assert.equal(freshDeviceMerged.wins, 30);
+  assert.equal(freshDeviceMerged.avatarPhotoId, 'photo_012');
+  assert.equal(freshDeviceMerged.restoredFromCloud, true);
+  assert.equal(freshDeviceMerged.needsCloudSync, false);
+
+  // Returning device has newer offline progress and custom avatar override
+  const higherLocalMerged = mergeCloudAndLocalProfile(
+    {
+      totalXp: 500,
+      level: 3,
+      played: 10,
+      wins: 5,
+      avatarPhotoId: 'photo_001',
+    },
+    {
+      played: 14,
+      wins: 9,
+      totalXp: 1_200,
+      level: 5,
+      avatarPhotoId: 'photo_099',
+    }
+  );
+  assert.equal(higherLocalMerged.totalXp, 1_200);
+  assert.ok(higherLocalMerged.level >= 5);
+  assert.equal(higherLocalMerged.isVip, false);
+  assert.equal(higherLocalMerged.played, 14);
+  assert.equal(higherLocalMerged.wins, 9);
+  assert.equal(higherLocalMerged.avatarPhotoId, 'photo_099');
+  assert.equal(higherLocalMerged.needsCloudSync, true);
+
+  // First-time cloud user initializes cleanly and marks sync needed
+  const newUserMerged = mergeCloudAndLocalProfile(null, {
+    played: 2,
+    wins: 5, // wins intentionally exceeds played -> clamped safely to <= played
+    totalXp: 250,
+    level: 2,
+    avatarPhotoId: '',
+  });
+  assert.equal(newUserMerged.played, 2);
+  assert.equal(newUserMerged.wins, 2);
+  assert.equal(newUserMerged.isVip, false);
+  assert.equal(newUserMerged.needsCloudSync, true);
+
+  // mergeCloudUserProgress computes monotonic cloud hydration
+  const hydratedProgress = mergeCloudUserProgress(null, 5000, 4);
+  assert.equal(hydratedProgress.totalXp, 5000);
+  assert.ok(hydratedProgress.level >= 2);
+  assert.equal(hydratedProgress.completedMissionsCount, 4);
+});
+
+test('WebKit pattern errors, static-host local fallback login/recovery, and disk-backed ServerAuthStore work reliably', async () => {
+  assert.equal(isWebKitPatternError('The string did not match the expected pattern.'), true);
+  assert.equal(isStaticHostResponse({ status: 404, isNonJsonResponse: false }), true);
+  assert.equal(isStaticHostResponse({ status: 200, isNonJsonResponse: true }), true);
+  assert.equal(isStaticHostResponse({ status: 401, isNonJsonResponse: false }), false);
+
+  const sanitizedAr = sanitizeAuthErrorMessage('The string did not match the expected pattern.', true);
+  assert.equal(sanitizedAr.includes('expected pattern'), false);
+
+  // In-memory storage mock for client-side fallback test
+  const memMap = new Map<string, string>();
+  const memStorage = {
+    getItem: (k: string) => memMap.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      memMap.set(k, v);
+    },
+  };
+
+  const regLocal = await loginOrRegisterLocalFallback(
+    { email: 'Ilyas@Example.com', username: 'Ilyasazaghmi', passcode: 'pass1234' },
+    memStorage
+  );
+  assert.equal(regLocal.ok, true);
+  if (!regLocal.ok) return;
+  assert.equal(regLocal.isNewAccount, true);
+
+  const wrongLocal = await loginOrRegisterLocalFallback(
+    { email: 'ilyas@example.com', username: 'Ilyasazaghmi', passcode: 'wrong' },
+    memStorage
+  );
+  assert.equal(wrongLocal.ok, false);
+
+  const rec = requestLocalRecoveryFallback('ilyas@example.com', memStorage, 1_700_000_000_000);
+  assert.equal(rec.ok, true);
+  if (!rec.ok) return;
+
+  const rst = await resetLocalPasswordFallback(
+    { email: 'ilyas@example.com', code: rec.code, newPasscode: 'pass9999' },
+    memStorage,
+    1_700_000_005_000
+  );
+  assert.equal(rst.ok, true);
+
+  const okLocal = await loginOrRegisterLocalFallback(
+    { email: 'ilyas@example.com', username: 'Ilyasazaghmi', passcode: 'pass9999' },
+    memStorage
+  );
+  assert.equal(okLocal.ok, true);
+
+  // Disk-backed ServerAuthStore persistence across instances (server restart simulation)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ilyas-auth-'));
+  const storeFile = path.join(tmpDir, 'accounts.json');
+  try {
+    const store1 = new ServerAuthStore({ storageFile: storeFile });
+    const r1 = store1.loginOrRegister({
+      email: 'persist@example.com',
+      username: 'PersistUser',
+      passcode: 'secret5678',
+    });
+    assert.equal(r1.ok, true);
+
+    const store2 = new ServerAuthStore({ storageFile: storeFile });
+    const r2 = store2.loginOrRegister({
+      email: 'persist@example.com',
+      username: 'PersistUser',
+      passcode: 'secret5678',
+    });
+    assert.equal(r2.ok, true);
+    if (r2.ok) assert.equal(r2.isNewAccount, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
+

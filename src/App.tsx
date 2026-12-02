@@ -1,10 +1,14 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { onAuthStateChanged, signOut, User as FirebaseUser } from 'firebase/auth';
-import { auth, testFirestoreConnection } from './lib/firebase';
+import { auth, ensureAuthPersistence, testFirestoreConnection, waitForAuthReady } from './lib/firebase';
+import { safeFetchJson } from './utils/safeFetch';
 import {
+  CloudUserProfile,
   fetchCloudAchievements,
   fetchCloudGalleryEntries,
   fetchCloudGameProgress,
+  fetchCloudUserProfile,
+  mergeCloudAndLocalProfile,
   recordCloudGameOutcome,
   saveCloudGalleryEntry,
   syncFirebaseAndSqlProfile,
@@ -13,7 +17,7 @@ import {
 } from './lib/firestoreSync';
 import { Language, translations } from './locales/translations';
 import { Header } from './components/Header';
-import { AuthModal } from './components/AuthModal';
+import { AuthModal, ServerAuthUser } from './components/AuthModal';
 import { GamePortalHome } from './components/GamePortalHome';
 import { TicTacToe } from './games/TicTacToe';
 import { BrainPuzzles } from './games/BrainPuzzles';
@@ -32,6 +36,7 @@ import { AiStudio, AiStudioTab } from './components/AiStudio';
 import { ToastContainer, ToastMessage } from './components/Toast';
 import { LeaderboardModal } from './components/LeaderboardModal';
 import { DailyMissionsModal } from './components/DailyMissionsModal';
+import { DailyRewardsModal } from './components/DailyRewardsModal';
 import { ProfileModal } from './components/ProfileModal';
 import { FeedbackModal } from './components/FeedbackModal';
 import { OwnerDashboardModal } from './components/OwnerDashboardModal';
@@ -54,18 +59,27 @@ import {
   getDoublePointsRemainingMs,
   getMaintenanceStatus,
   getScoreMultiplier,
+  getTurnStealNextResetMs,
+  getTurnStealRemainingUses,
   loadStoreState,
   purchasePowerUp,
   saveStoreState,
 } from './utils/storeAndDifficulty';
 import {
+  DAY_FOUR_CUSTOM_FEATURES,
+  DayFourCustomFeatureId,
+  SevenDayRewardState,
+  claimSevenDayReward,
   getDateKey,
+  getSevenDayStatus,
   loadDailyStreak,
+  loadSevenDayRewardState,
   recordDailyGamePlay,
   recordDailyLogin,
   saveDailyStreak,
+  saveSevenDayRewardState,
 } from './utils/dailyStreak';
-import { addXp, getUserProgress } from './utils/missions';
+import { addXp, getUserProgress, mergeCloudUserProgress } from './utils/missions';
 import {
   ARCADE_GAMES_META,
   ArcadeGameId,
@@ -76,8 +90,10 @@ import {
   resetArcadeProgress,
   saveArcadeProgress,
   selectArcadeStage,
+  skipArcadeStages,
 } from './utils/arcadeProgress';
 import { clampStageLevel } from './utils/stageProgression';
+import { isVipPlayer } from './utils/socialAndMultiplayer';
 import {
   PersonalGalleryState,
   getAvatarPreviewUrl,
@@ -112,6 +128,13 @@ export default function App() {
   });
 
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const latestAuthUidRef = useRef<string | null>(null);
+  const serverSessionActiveRef = useRef<boolean>(
+    typeof window !== 'undefined' &&
+      (localStorage.getItem('ilyas_auth_mode') === 'server' ||
+        (!localStorage.getItem('ilyas_auth_mode') && Boolean(localStorage.getItem('ilyas_chat_username'))))
+  );
   const [currentUser, setCurrentUser] = useState<string | null>(() => {
     if (typeof window !== 'undefined') {
       return localStorage.getItem('ilyas_chat_username') || null;
@@ -124,6 +147,7 @@ export default function App() {
   const [showStatsModal, setShowStatsModal] = useState<boolean>(false);
   const [showLeaderboardModal, setShowLeaderboardModal] = useState<boolean>(false);
   const [showMissionsModal, setShowMissionsModal] = useState<boolean>(false);
+  const [showDailyRewardsModal, setShowDailyRewardsModal] = useState<boolean>(false);
   const [showFeedbackModal, setShowFeedbackModal] = useState<boolean>(false);
   const [feedbackInitialTab, setFeedbackInitialTab] = useState<'submit' | 'owner'>('submit');
   const [showOwnerDashboardModal, setShowOwnerDashboardModal] = useState<boolean>(false);
@@ -143,17 +167,24 @@ export default function App() {
 
   // Unified Store, Difficulty, Power-Up & Maintenance Timers
   const [storeState, setStoreState] = useState<PlayerStoreState>(() => loadStoreState(currentUser));
+  const [sevenDayState, setSevenDayState] = useState<SevenDayRewardState>(() =>
+    loadSevenDayRewardState(currentUser)
+  );
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [activeFreezeUntil, setActiveFreezeUntil] = useState<number>(0);
   const [hintTick, setHintTick] = useState<number>(0);
   const [skipTick, setSkipTick] = useState<number>(0);
   const [extraTimeTick, setExtraTimeTick] = useState<number>(0);
+  const [shadowShieldTick, setShadowShieldTick] = useState<number>(0);
 
   const network = useNetworkStatus(6000);
   const maintenance = getMaintenanceStatus(new Date(nowMs));
   const doubleRemainingSeconds = Math.ceil(getDoublePointsRemainingMs(storeState, nowMs) / 1000);
   const freezeRemainingSeconds = Math.max(0, Math.ceil((activeFreezeUntil - nowMs) / 1000));
   const activeScoreMultiplier = getScoreMultiplier(storeState, nowMs);
+  const turnStealRemainingToday = getTurnStealRemainingUses(storeState, nowMs);
+  const turnStealResetMs = getTurnStealNextResetMs(storeState, nowMs);
+  const sevenDayStatus = getSevenDayStatus(sevenDayState, getDateKey(new Date(nowMs)));
 
   // Screen shake & toast state
   const [isScreenShaking, setIsScreenShaking] = useState(false);
@@ -172,6 +203,8 @@ export default function App() {
     }
     return { played: 0, wins: 0 };
   });
+  const statsRef = useRef(stats);
+  statsRef.current = stats;
 
   const triggerScreenShake = useCallback(() => {
     setIsScreenShaking(true);
@@ -221,32 +254,136 @@ export default function App() {
   }, [activeGameId, triggerAchievementProgress]);
 
   useEffect(() => {
+    let isMounted = true;
     document.documentElement.setAttribute('dir', 'rtl');
     document.documentElement.setAttribute('lang', 'ar');
 
-    // Verify Firestore connection on boot
+    // Configure durable Firebase Auth persistence & verify Firestore connection on boot
+    ensureAuthPersistence().catch(() => {});
     testFirestoreConnection().catch(() => {});
 
-    // Subscribe to Firebase Auth state
-    const unsubscribe = onAuthStateChanged(auth, (user) => {
+    // Restore persistent server-side session cookie (if logged in with email/username/password)
+    safeFetchJson<{
+      ok?: boolean;
+      authenticated?: boolean;
+      token?: string;
+      user?: ServerAuthUser | null;
+    }>('/api/auth/session')
+      .then((res) => {
+        if (!isMounted) return;
+        if (res.ok && res.data?.authenticated && res.data.user) {
+          serverSessionActiveRef.current = true;
+          localStorage.setItem('ilyas_auth_mode', 'server');
+          if (res.data.token) {
+            setSessionToken(res.data.token);
+          }
+          const verifiedName = res.data.user.displayName;
+          setCurrentUser(verifiedName);
+          localStorage.setItem('ilyas_chat_username', verifiedName);
+          if (res.data.user.email) {
+            localStorage.setItem('ilyas_chat_email', res.data.user.email);
+          }
+          setShowAuthModalExplicit(false);
+        } else if (res.ok && res.data && res.data.authenticated === false) {
+          waitForAuthReady().then((readyUser) => {
+            if (!isMounted || readyUser || localStorage.getItem('ilyas_auth_mode') === 'firebase') return;
+            if (localStorage.getItem('ilyas_auth_mode') === 'server') {
+              serverSessionActiveRef.current = false;
+              setSessionToken(null);
+              localStorage.removeItem('ilyas_auth_mode');
+              localStorage.removeItem('ilyas_chat_username');
+              localStorage.removeItem('ilyas_chat_email');
+              setCurrentUser(null);
+            }
+          });
+        }
+      })
+      .catch(() => {});
+
+    // Subscribe to Firebase Auth state: restore cloud profile FIRST on reload/device switch before syncing
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      if (!isMounted) return;
+      latestAuthUidRef.current = user ? user.uid : null;
       setFirebaseUser(user);
+
       if (user) {
+        serverSessionActiveRef.current = false;
+        localStorage.setItem('ilyas_auth_mode', 'firebase');
         const label = user.displayName || user.email || user.uid;
+        localStorage.setItem('ilyas_chat_username', label);
+        if (user.email) {
+          localStorage.setItem('ilyas_chat_email', user.email);
+        }
         setCurrentUser(label);
         setShowAuthModalExplicit(false);
-        const progress = getUserProgress(label);
-        const loadedGal = loadPersonalGallery(label);
-        setGalleryState(loadedGal);
-        syncFirebaseAndSqlProfile(user, {
-          played: stats.played,
-          wins: stats.wins,
-          totalXp: progress.totalXp,
-          level: progress.level,
-          avatarPhotoId: loadedGal.avatarPhotoId || '',
-        }).catch(() => {});
+
+        const localGal = loadPersonalGallery(label);
+        setGalleryState(localGal);
+
+        const currentLocalStats = statsRef.current;
+        const localProgress = getUserProgress(label);
+
+        let cloudProfile: CloudUserProfile | null = null;
+        try {
+          cloudProfile = await fetchCloudUserProfile(user);
+        } catch {
+          cloudProfile = null;
+        }
+        if (!isMounted || latestAuthUidRef.current !== user.uid) return;
+
+        const mergedProfile = mergeCloudAndLocalProfile(cloudProfile, {
+          played: currentLocalStats.played,
+          wins: currentLocalStats.wins,
+          totalXp: localProgress.totalXp,
+          level: localProgress.level,
+          avatarPhotoId: localGal.avatarPhotoId || '',
+        });
+
+        if (
+          mergedProfile.played !== currentLocalStats.played ||
+          mergedProfile.wins !== currentLocalStats.wins
+        ) {
+          const restoredStats = {
+            played: mergedProfile.played,
+            wins: mergedProfile.wins,
+          };
+          statsRef.current = restoredStats;
+          setStats(restoredStats);
+          try {
+            localStorage.setItem('ilyas_game_stats', JSON.stringify(restoredStats));
+          } catch {
+            // ignore storage quota errors
+          }
+        }
+
+        const restoredProgress = mergeCloudUserProgress(label, mergedProfile.totalXp);
+        setAchievementsVersion((v) => v + 1);
+
+        let resolvedAvatarId = localGal.avatarPhotoId || '';
+        if (mergedProfile.avatarPhotoId && !resolvedAvatarId) {
+          resolvedAvatarId = mergedProfile.avatarPhotoId;
+          const hydratedGallery: PersonalGalleryState = {
+            ...localGal,
+            avatarPhotoId: mergedProfile.avatarPhotoId,
+            updatedAt: new Date().toISOString(),
+          };
+          savePersonalGallery(label, hydratedGallery);
+          setGalleryState(hydratedGallery);
+        }
+
+        if (mergedProfile.needsCloudSync || !cloudProfile) {
+          syncFirebaseAndSqlProfile(user, {
+            played: mergedProfile.played,
+            wins: mergedProfile.wins,
+            totalXp: restoredProgress.totalXp,
+            level: Math.max(mergedProfile.level, restoredProgress.level),
+            avatarPhotoId: resolvedAvatarId,
+          }).catch(() => {});
+        }
 
         fetchCloudAchievements(user)
           .then((cloudMap) => {
+            if (!isMounted || latestAuthUidRef.current !== user.uid) return;
             const localMap = getUnlockedAchievementsMap(label);
             const merged = mergeAchievementMaps(localMap, cloudMap);
             saveUnlockedAchievementsMap(label, merged);
@@ -256,6 +393,7 @@ export default function App() {
 
         fetchCloudGameProgress(user)
           .then((cloudGames) => {
+            if (!isMounted || latestAuthUidRef.current !== user.uid) return;
             const entries = Object.values(cloudGames);
             if (entries.length === 0) return;
             const localProg = getArcadeProgress(label);
@@ -289,19 +427,34 @@ export default function App() {
 
         fetchCloudGalleryEntries(user)
           .then((cloudEntries) => {
-            if (cloudEntries.length === 0) return;
-            const mergedGal = mergeCloudGalleryRecords(loadPersonalGallery(label), cloudEntries);
+            if (!isMounted || latestAuthUidRef.current !== user.uid) return;
+            if (cloudEntries.length === 0 && !resolvedAvatarId) return;
+            const mergedGal = mergeCloudGalleryRecords(
+              loadPersonalGallery(label),
+              cloudEntries,
+              resolvedAvatarId || null
+            );
             savePersonalGallery(label, mergedGal);
             setGalleryState(mergedGal);
           })
           .catch(() => {});
-      } else {
-        setCurrentUser(null);
-        setGalleryState(loadPersonalGallery(null));
+      } else if (!serverSessionActiveRef.current) {
+        const authMode = localStorage.getItem('ilyas_auth_mode');
+        const savedLocal = localStorage.getItem('ilyas_chat_username');
+        if (authMode === 'firebase' || !savedLocal) {
+          localStorage.removeItem('ilyas_auth_mode');
+          localStorage.removeItem('ilyas_chat_username');
+          localStorage.removeItem('ilyas_chat_email');
+          setCurrentUser(null);
+          setGalleryState(loadPersonalGallery(null));
+        }
       }
     });
 
-    return () => unsubscribe();
+    return () => {
+      isMounted = false;
+      unsubscribe();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -318,6 +471,7 @@ export default function App() {
   // Reload store state, gallery & record daily login streak bonus whenever active user changes
   useEffect(() => {
     setGalleryState(loadPersonalGallery(currentUser));
+    setSevenDayState(loadSevenDayRewardState(currentUser));
     let loadedStore = loadStoreState(currentUser);
 
     const isOwner = currentUser?.toLowerCase() === 'aza12ghmi80' || currentUser?.toLowerCase() === 'aza12ghmi80@gmail.com';
@@ -325,8 +479,9 @@ export default function App() {
       loadedStore = {
         ...loadedStore,
         walletPoints: 999999999,
-        inventory: { hint: 99, skip: 99, extraTime: 99, freezeTime: 99 },
+        inventory: { hint: 99, skip: 99, extraTime: 99, freezeTime: 99, shadowShield: 99, turnSteal: 99 },
         doublePointsExpiresAt: Date.now() + 86400000,
+        vipExpiresAt: Math.max(loadedStore.vipExpiresAt || 0, Date.now() + 86400000 * 365),
         updatedAt: new Date().toISOString(),
       };
       saveStoreState(currentUser, loadedStore);
@@ -407,6 +562,10 @@ export default function App() {
 
   const handleUsePowerUp = useCallback(
     (itemId: Exclude<PowerUpId, 'doublePoints'>) => {
+      if (itemId === 'turnSteal') {
+        setShowStoreModal(true);
+        return;
+      }
       const res = consumePowerUp(storeState, itemId, Date.now());
       if (!res.ok) {
         setShowStoreModal(true);
@@ -420,8 +579,190 @@ export default function App() {
       else if (itemId === 'skip') setSkipTick((t) => t + 1);
       else if (itemId === 'extraTime') setExtraTimeTick((t) => t + 1);
       else if (itemId === 'freezeTime') setActiveFreezeUntil(Date.now() + 10_000);
+      else if (itemId === 'shadowShield') setShadowShieldTick((t) => t + 1);
     },
     [storeState, currentUser]
+  );
+
+  const handleExecuteTurnSteal = useCallback((): {
+    ok: boolean;
+    reason?: 'no_inventory' | 'daily_limit';
+  } => {
+    const latest = loadStoreState(currentUser);
+    const res = consumePowerUp(latest, 'turnSteal', Date.now());
+    if (!res.ok) {
+      return { ok: false, reason: res.reason };
+    }
+    setStoreState(res.nextState);
+    saveStoreState(currentUser, res.nextState);
+    return { ok: true };
+  }, [currentUser]);
+
+  const handleApplyStageSkips = useCallback(
+    (gameId: ArcadeGameId, count: number = 1) => {
+      const latestStore = loadStoreState(currentUser);
+      const available = latestStore.stageSkips || 0;
+      const toConsume = Math.min(available, Math.max(1, Math.floor(count)));
+      if (toConsume <= 0) return;
+
+      const arcProg = getArcadeProgress(currentUser);
+      const skipped = skipArcadeStages(arcProg, gameId, toConsume);
+      if (skipped.stagesSkipped <= 0) {
+        addToast({
+          type: 'info',
+          titleEn: 'Stage Already Maxed',
+          titleAr: 'وصلت لأقصى مرحلة بالفعل',
+          descEn: 'This game has already unlocked up to Stage 100!',
+          descAr: 'تم فتح المراحل حتى 100 بالفعل لهذه اللعبة!',
+        });
+        return;
+      }
+
+      saveArcadeProgress(currentUser, skipped.nextState);
+      setArcadeVersion((v) => v + 1);
+
+      const nextStore: PlayerStoreState = {
+        ...latestStore,
+        stageSkips: Math.max(0, available - skipped.stagesSkipped),
+        updatedAt: new Date().toISOString(),
+      };
+      setStoreState(nextStore);
+      saveStoreState(currentUser, nextStore);
+      sfx.playSuccess();
+      addToast({
+        type: 'win',
+        titleEn: `Skipped ${skipped.stagesSkipped} Stage(s)!`,
+        titleAr: `تم تخطي ${skipped.stagesSkipped} مرحلة!`,
+        descEn: `Unlocked Stage ${skipped.newUnlocked} in ${translations.en.games[gameId].title}.`,
+        descAr: `تم فتح المرحلة ${skipped.newUnlocked} في ${translations.ar.games[gameId].title}.`,
+      });
+    },
+    [currentUser, addToast]
+  );
+
+  const handleClaimSevenDayReward = useCallback(
+    (options?: { customFeatureId?: DayFourCustomFeatureId; skipGameId?: ArcadeGameId }) => {
+      const now = Date.now();
+      const todayKey = getDateKey(new Date(now));
+      const latestSevenDay = loadSevenDayRewardState(currentUser);
+      const res = claimSevenDayReward(latestSevenDay, todayKey, options);
+      if (!res.ok) {
+        sfx.playError();
+        addToast({
+          type: 'info',
+          titleEn: 'Already Claimed Today',
+          titleAr: 'تم استلام مكافأة اليوم بالفعل',
+          descEn: 'Come back tomorrow to unlock the next day in the 7-day calendar.',
+          descAr: 'عد غداً لفتح اليوم التالي في تقويم الـ 7 أيام.',
+        });
+        return;
+      }
+
+      saveSevenDayRewardState(currentUser, res.nextState);
+      setSevenDayState(res.nextState);
+
+      const latestStore = loadStoreState(currentUser);
+      let nextStore: PlayerStoreState = {
+        ...latestStore,
+        walletPoints: latestStore.walletPoints + res.coinsAwarded,
+        updatedAt: new Date(now).toISOString(),
+      };
+
+      // Day 2: Skip 2 stages (immediately on selected game if provided, else banked)
+      let immediatelySkippedTo: number | null = null;
+      if (res.stageSkipsAwarded > 0) {
+        if (options?.skipGameId) {
+          const arcProg = getArcadeProgress(currentUser);
+          const skipOutcome = skipArcadeStages(arcProg, options.skipGameId, res.stageSkipsAwarded);
+          if (skipOutcome.stagesSkipped > 0) {
+            saveArcadeProgress(currentUser, skipOutcome.nextState);
+            setArcadeVersion((v) => v + 1);
+            immediatelySkippedTo = skipOutcome.newUnlocked;
+            const leftover = Math.max(0, res.stageSkipsAwarded - skipOutcome.stagesSkipped);
+            if (leftover > 0) {
+              nextStore.stageSkips = (nextStore.stageSkips || 0) + leftover;
+            }
+          } else {
+            nextStore.stageSkips = (nextStore.stageSkips || 0) + res.stageSkipsAwarded;
+          }
+        } else {
+          nextStore.stageSkips = (nextStore.stageSkips || 0) + res.stageSkipsAwarded;
+        }
+      }
+
+      // Day 4: Custom Feature Selection perks
+      if (res.customFeature) {
+        const feat =
+          DAY_FOUR_CUSTOM_FEATURES.find((f) => f.id === res.customFeature?.id) || res.customFeature;
+        nextStore = {
+          ...nextStore,
+          inventory: {
+            ...nextStore.inventory,
+            shadowShield: nextStore.inventory.shadowShield + (feat.bonusShadowShields ?? 0),
+            hint: nextStore.inventory.hint + (feat.bonusHints ?? 0),
+          },
+          unlockedCustomFeatures: Array.from(
+            new Set([...(nextStore.unlockedCustomFeatures || []), feat.id])
+          ),
+        };
+      }
+
+      // Day 6 (1-day VIP) & Day 7 (3-day VIP)
+      if (res.vipDaysAwarded > 0) {
+        const vipBase = Math.max(now, nextStore.vipExpiresAt || 0);
+        nextStore.vipExpiresAt = vipBase + res.vipDaysAwarded * 86_400_000;
+      }
+
+      saveStoreState(currentUser, nextStore);
+      setStoreState(nextStore);
+
+      // Day 4 or Day 7 XP
+      if (res.xpAwarded > 0) {
+        addXp(currentUser, res.xpAwarded, false);
+        setAchievementsVersion((v) => v + 1);
+      }
+
+      sfx.playSuccess();
+      const summaryPartsEn: string[] = [];
+      const summaryPartsAr: string[] = [];
+      if (res.coinsAwarded > 0) {
+        summaryPartsEn.push(`+${res.coinsAwarded.toLocaleString()} Coins`);
+        summaryPartsAr.push(`+${res.coinsAwarded.toLocaleString()} عملة`);
+      }
+      if (res.stageSkipsAwarded > 0) {
+        summaryPartsEn.push(
+          immediatelySkippedTo
+            ? `Skipped to Stage ${immediatelySkippedTo}`
+            : `+${res.stageSkipsAwarded} Stage Skips`
+        );
+        summaryPartsAr.push(
+          immediatelySkippedTo
+            ? `تم التخطي إلى المرحلة ${immediatelySkippedTo}`
+            : `+${res.stageSkipsAwarded} تخطي مراحل`
+        );
+      }
+      if (res.customFeature) {
+        summaryPartsEn.push(res.customFeature.titleEn);
+        summaryPartsAr.push(res.customFeature.titleAr);
+      }
+      if (res.vipDaysAwarded > 0) {
+        summaryPartsEn.push(`${res.vipDaysAwarded}-Day VIP`);
+        summaryPartsAr.push(`VIP لمدة ${res.vipDaysAwarded} يوم`);
+      }
+      if (res.xpAwarded > 0) {
+        summaryPartsEn.push(`+${res.xpAwarded} XP`);
+        summaryPartsAr.push(`+${res.xpAwarded} نقطة خبرة`);
+      }
+
+      addToast({
+        type: 'win',
+        titleEn: `Day ${res.claimedDay} Daily Reward Claimed!`,
+        titleAr: `تم استلام مكافأة اليوم ${res.claimedDay}!`,
+        descEn: summaryPartsEn.join(' • '),
+        descAr: summaryPartsAr.join(' • '),
+      });
+    },
+    [currentUser, addToast]
   );
 
   const handleSelectStage = useCallback(
@@ -565,9 +906,24 @@ export default function App() {
           level: progress.level,
           avatarPhotoId: galleryState.avatarPhotoId || '',
         }).catch(() => {});
+      } else if (sessionToken || serverSessionActiveRef.current) {
+        const progress = getUserProgress(currentUser);
+        safeFetchJson('/api/game/result', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+          },
+          body: JSON.stringify({
+            gameType: gameId,
+            score,
+            won,
+            xpEarned: progress.totalXp,
+          }),
+        }).catch(() => {});
       }
     },
-    [currentUser, firebaseUser, stats, addToast, triggerAchievementProgress, galleryState.avatarPhotoId]
+    [currentUser, firebaseUser, sessionToken, stats, addToast, triggerAchievementProgress, galleryState.avatarPhotoId]
   );
 
   const recordGameResult = (won: boolean, gameType = 'tictactoe', score = 0, stageLevel?: number) => {
@@ -584,12 +940,23 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    latestAuthUidRef.current = null;
+    serverSessionActiveRef.current = false;
+    setSessionToken(null);
+    try {
+      await safeFetchJson('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // ignore server logout failure
+    }
     try {
       await signOut(auth);
     } catch {
       // ignore signOut failure
     }
+    localStorage.removeItem('ilyas_auth_mode');
     localStorage.removeItem('ilyas_game_user');
+    localStorage.removeItem('ilyas_chat_username');
+    localStorage.removeItem('ilyas_chat_email');
     setFirebaseUser(null);
     setCurrentUser(null);
   };
@@ -614,7 +981,7 @@ export default function App() {
     const updated: PlayerStoreState = {
       ...current,
       walletPoints: 999999999,
-      inventory: { hint: 99, skip: 99, extraTime: 99, freezeTime: 99 },
+      inventory: { hint: 99, skip: 99, extraTime: 99, freezeTime: 99, shadowShield: 99, turnSteal: 99 },
       doublePointsExpiresAt: Date.now() + 86400000 * 365,
       updatedAt: new Date().toISOString(),
     };
@@ -655,6 +1022,14 @@ export default function App() {
   const handleOwnerGrantVipStatus = useCallback(() => {
     addXp(currentUser, 999999, false);
     setAchievementsVersion((v) => v + 1);
+    const current = loadStoreState(currentUser);
+    const updatedStore: PlayerStoreState = {
+      ...current,
+      vipExpiresAt: Math.max(current.vipExpiresAt || 0, Date.now() + 86400000 * 365),
+      updatedAt: new Date().toISOString(),
+    };
+    saveStoreState(currentUser, updatedStore);
+    setStoreState(updatedStore);
     if (typeof window !== 'undefined') {
       localStorage.setItem(`ilyas_vip_status_${currentUser || 'owner'}`, 'true');
     }
@@ -708,12 +1083,14 @@ export default function App() {
   void arcadeVersion;
   void achievementsVersion;
   const activeProfileProgress = getUserProgress(currentUser);
+  const isVipCurrentlyActive = isVipPlayer(activeProfileProgress.level, storeState.vipExpiresAt, nowMs);
   const activeAvatarUrl = getAvatarPreviewUrl(galleryState);
 
   const social = useSocialMultiplayer({
     currentUser,
     firebaseUser,
     profileLevel: activeProfileProgress.level,
+    vipExpiresAt: isVipCurrentlyActive ? Math.max(storeState.vipExpiresAt || 0, nowMs + 60_000) : 0,
     avatarPhotoId: galleryState.avatarPhotoId,
   });
 
@@ -742,9 +1119,16 @@ export default function App() {
       {shouldShowAuthModal && (
         <AuthModal
           lang={lang}
-          onAuthenticate={(displayName, user) => {
+          onAuthenticate={(displayName, user, token, srvUser) => {
+            const isServerMode = Boolean(srvUser || !user);
+            serverSessionActiveRef.current = isServerMode;
+            localStorage.setItem('ilyas_auth_mode', isServerMode ? 'server' : 'firebase');
+            if (token) setSessionToken(token);
             setCurrentUser(displayName);
-            if (user) setFirebaseUser(user);
+            if (user) {
+              latestAuthUidRef.current = user.uid;
+              setFirebaseUser(user);
+            }
             setShowAuthModalExplicit(false);
             addToast({
               type: 'info',
@@ -782,6 +1166,8 @@ export default function App() {
             setShowFeedbackModal(true);
           }}
           onOpenStore={() => setShowStoreModal(true)}
+          onOpenDailyRewards={() => setShowDailyRewardsModal(true)}
+          hasClaimableDailyReward={sevenDayStatus.canClaimToday}
           walletPoints={storeState.walletPoints}
           network={network}
           onOpenAiStudio={() => {
@@ -800,6 +1186,7 @@ export default function App() {
           activeGameId={activeGameId}
           currentUser={currentUser}
           profileLevel={activeProfileProgress.level}
+          isVipActive={isVipCurrentlyActive}
           avatarUrl={activeAvatarUrl}
           onLogout={handleLogout}
         />
@@ -825,6 +1212,8 @@ export default function App() {
                 onChangeDifficulty={handleChangeDifficulty}
                 walletPoints={storeState.walletPoints}
                 onOpenStore={() => setShowStoreModal(true)}
+                onOpenDailyRewards={() => setShowDailyRewardsModal(true)}
+                hasClaimableDailyReward={sevenDayStatus.canClaimToday}
                 onOpenPlayroom={() => setShowPlayroomModal(true)}
                 onSelectGame={(gameId) => {
                   recordRecentGame(currentUser, gameId);
@@ -862,11 +1251,17 @@ export default function App() {
                     freezeRemainingSeconds={freezeRemainingSeconds}
                     onUsePowerUp={handleUsePowerUp}
                     onOpenStore={() => setShowStoreModal(true)}
+                    activeGameId={activeGameId}
                     currentLevel={curStage}
                     unlockedLevel={unlStage}
                     gameXp={rawGxp}
                     gameLevel={gxpSnap.level}
                     onSelectStage={isArcadeId ? (lvl) => handleSelectStage(gid, lvl) : undefined}
+                    onUseStageSkips={
+                      isArcadeId && (storeState.stageSkips || 0) > 0
+                        ? () => handleApplyStageSkips(gid, 1)
+                        : undefined
+                    }
                     network={network}
                   />
                 </div>
@@ -975,6 +1370,12 @@ export default function App() {
                       hintTick={hintTick}
                       skipTick={skipTick}
                       extraTimeTick={extraTimeTick}
+                      shadowShieldTick={shadowShieldTick}
+                      shadowShieldOwned={storeState.inventory.shadowShield}
+                      onActivateShadowShield={() => handleUsePowerUp('shadowShield')}
+                      onOpenStore={() => setShowStoreModal(true)}
+                      onShake={triggerScreenShake}
+                      network={network}
                       {...stageFor('stealth')}
                     />
                   )}
@@ -1048,6 +1449,11 @@ export default function App() {
                       hintTick={hintTick}
                       skipTick={skipTick}
                       extraTimeTick={extraTimeTick}
+                      turnStealOwned={storeState.inventory.turnSteal}
+                      turnStealRemainingToday={turnStealRemainingToday}
+                      turnStealResetMs={turnStealResetMs}
+                      onExecuteTurnSteal={handleExecuteTurnSteal}
+                      onOpenStore={() => setShowStoreModal(true)}
                       {...stageFor('tictactoe')}
                     />
                   )}
@@ -1134,6 +1540,19 @@ export default function App() {
         currentUser={currentUser}
       />
 
+      {/* 7-Day Daily Login Rewards Modal */}
+      <DailyRewardsModal
+        isOpen={showDailyRewardsModal}
+        onClose={() => setShowDailyRewardsModal(false)}
+        lang={lang}
+        theme={theme}
+        rewardState={sevenDayState}
+        bankedStageSkips={storeState.stageSkips || 0}
+        vipExpiresAt={storeState.vipExpiresAt || 0}
+        onClaimReward={handleClaimSevenDayReward}
+        onApplyBankedSkipToGame={handleApplyStageSkips}
+      />
+
       {/* Player Profile, Private Game XP & 100-Photo Gallery Modal */}
       <ProfileModal
         isOpen={showStatsModal}
@@ -1146,6 +1565,7 @@ export default function App() {
         achievementsVersion={achievementsVersion}
         arcadeVersion={arcadeVersion}
         playerId={social.myIdentity.playerId}
+        isVip={isVipCurrentlyActive}
         onGalleryUpdated={(nextGallery) => {
           setGalleryState(nextGallery);
           if (firebaseUser) {

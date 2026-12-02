@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Language, translations } from '../locales/translations';
 import { sfx } from '../utils/audio';
+import { safeFetchJson } from '../utils/safeFetch';
 import {
   isDuplicateImage,
   loadPersonalGallery,
@@ -155,18 +156,15 @@ export const OwnerDashboardModal: React.FC<OwnerDashboardModalProps> = ({
   const fetchOnlinePlayers = async () => {
     setIsLoadingPlayers(true);
     try {
-      const res = await fetch('/api/owner/players', {
+      const res = await safeFetchJson<{ players?: typeof playersList }>('/api/owner/players', {
         headers: {
           'x-owner-passcode': 'ilyas4440',
           'x-owner-email': 'aza12ghmi8@gmail.com',
         },
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.players)) {
-          setPlayersList(data.players);
-          return;
-        }
+      if (res.ok && res.data && Array.isArray(res.data.players)) {
+        setPlayersList(res.data.players);
+        return;
       }
     } catch {
       // fallback to mock registered list if server unavailable
@@ -218,17 +216,14 @@ export const OwnerDashboardModal: React.FC<OwnerDashboardModalProps> = ({
 
   const fetchFeedbacks = async () => {
     try {
-      const res = await fetch('/api/feedback', {
+      const res = await safeFetchJson<{ feedbacks?: typeof feedbacks }>('/api/feedback', {
         headers: {
           'x-owner-passcode': 'ilyas4440',
           'x-owner-email': 'aza12ghmi8@gmail.com',
         },
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.feedbacks)) {
-          setFeedbacks(data.feedbacks);
-        }
+      if (res.ok && res.data && Array.isArray(res.data.feedbacks)) {
+        setFeedbacks(res.data.feedbacks);
       }
     } catch {
       // ignore

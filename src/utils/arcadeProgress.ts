@@ -179,6 +179,42 @@ export function applyStageSelection(
   };
 }
 
+export function skipArcadeStages(
+  state: ArcadeProgressState,
+  gameId: ArcadeGameId,
+  skipCount: number = 2
+): {
+  nextState: ArcadeProgressState;
+  previousUnlocked: number;
+  newUnlocked: number;
+  stagesSkipped: number;
+} {
+  const cleanSkip = Math.max(1, Math.floor(skipCount));
+  const previousUnlocked = clampStageLevel(state.unlockedLevels?.[gameId] ?? 1);
+  const newUnlocked = clampStageLevel(Math.min(MAX_GAME_LEVEL, previousUnlocked + cleanSkip));
+  const stagesSkipped = Math.max(0, newUnlocked - previousUnlocked);
+
+  return {
+    nextState: {
+      ...state,
+      unlockedLevels: {
+        ...createDefaultLevels(),
+        ...(state.unlockedLevels || {}),
+        [gameId]: newUnlocked,
+      },
+      activeLevels: {
+        ...createDefaultLevels(),
+        ...(state.activeLevels || {}),
+        [gameId]: newUnlocked,
+      },
+      updatedAt: new Date().toISOString(),
+    },
+    previousUnlocked,
+    newUnlocked,
+    stagesSkipped,
+  };
+}
+
 export function mergeHighScoreUpdate(
   state: ArcadeProgressState,
   gameId: ArcadeGameId,

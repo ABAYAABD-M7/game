@@ -30,9 +30,10 @@ export function useSocialMultiplayer(params: {
   currentUser: string | null;
   firebaseUser: FirebaseUser | null;
   profileLevel: number;
+  vipExpiresAt?: number;
   avatarPhotoId?: string | null;
 }) {
-  const { currentUser, firebaseUser, profileLevel, avatarPhotoId } = params;
+  const { currentUser, firebaseUser, profileLevel, vipExpiresAt = 0, avatarPhotoId } = params;
 
   const myIdentity = useMemo(() => {
     const cleanName = currentUser?.trim() || 'Guest';
@@ -45,10 +46,10 @@ export function useSocialMultiplayer(params: {
       playerId,
       displayName: cleanName,
       level: Math.max(1, Math.min(100, Math.floor(profileLevel || 1))),
-      isVip: isVipPlayer(profileLevel || 1),
+      isVip: isVipPlayer(profileLevel || 1, vipExpiresAt),
       avatarPhotoId: avatarPhotoId || undefined,
     };
-  }, [currentUser, firebaseUser?.uid, profileLevel, avatarPhotoId]);
+  }, [currentUser, firebaseUser?.uid, profileLevel, vipExpiresAt, avatarPhotoId]);
 
   const wsRef = useRef<WebSocket | null>(null);
   const myIdentityRef = useRef(myIdentity);

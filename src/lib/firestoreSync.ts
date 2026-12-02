@@ -14,9 +14,17 @@ import {
   where,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
+import { safeFetchJson } from '../utils/safeFetch';
 import { LeaderboardEntry } from '../utils/leaderboard';
 import { PhotoDescriptionEntry } from '../utils/personalGallery';
 import { derivePlayerId, isVipPlayer, makeDmThreadId } from '../utils/socialAndMultiplayer';
+import {
+  CloudUserProfile,
+  mergeCloudAndLocalProfile,
+} from '../utils/profileMerge';
+
+export type { CloudUserProfile };
+export { mergeCloudAndLocalProfile };
 
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_\-]+$/;
 
@@ -26,6 +34,16 @@ function isSafeId(id: string): boolean {
 
 function hasFirebaseTokenMethod(user: User | null): user is User {
   return Boolean(user && typeof (user as { getIdToken?: unknown }).getIdToken === 'function');
+}
+
+function timestampToIso(val: unknown): string | undefined {
+  if (val instanceof Timestamp) {
+    return val.toDate().toISOString();
+  }
+  if (typeof val === 'string' && val) {
+    return val;
+  }
+  return undefined;
 }
 
 export interface CloudGameProgressRecord {
@@ -39,6 +57,41 @@ export interface CloudGameProgressRecord {
   updatedAt: string;
 }
 
+export async function fetchCloudUserProfile(user: User | null): Promise<CloudUserProfile | null> {
+  if (!user || !isSafeId(user.uid)) return null;
+  const userPath = `users/${user.uid}`;
+  try {
+    const userRef = doc(db, 'users', user.uid);
+    const snap = await getDoc(userRef);
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    const totalXp = Math.max(0, Math.min(10_000_000, Math.round(Number(d.totalXp ?? 0) || 0)));
+    const level = Math.max(1, Math.min(100, Math.round(Number(d.level ?? 1) || 1)));
+    const played = Math.max(0, Math.min(1_000_000, Math.round(Number(d.played ?? 0) || 0)));
+    const wins = Math.max(0, Math.min(played, Math.round(Number(d.wins ?? 0) || 0)));
+    const playerId = typeof d.playerId === 'string' && isSafeId(d.playerId)
+      ? d.playerId
+      : derivePlayerId(user.uid);
+
+    return {
+      uid: String(d.uid || user.uid),
+      email: String(d.email || user.email || `${user.uid}@firebase.local`),
+      displayName: String(d.displayName || user.displayName || user.email?.split('@')[0] || 'Player'),
+      playerId,
+      totalXp,
+      level,
+      isVip: Boolean(d.isVip ?? isVipPlayer(level)),
+      played,
+      wins,
+      avatarPhotoId: typeof d.avatarPhotoId === 'string' ? d.avatarPhotoId : '',
+      createdAt: timestampToIso(d.createdAt),
+      updatedAt: timestampToIso(d.updatedAt),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, userPath);
+  }
+}
+
 export async function syncFirebaseAndSqlProfile(
   user: User,
   stats: { played: number; wins: number; totalXp: number; level: number; avatarPhotoId?: string | null }
@@ -46,9 +99,7 @@ export async function syncFirebaseAndSqlProfile(
   if (!isSafeId(user.uid)) return;
   const displayName = (user.displayName || user.email?.split('@')[0] || 'Player').slice(0, 80);
   const email = (user.email || `${user.uid}@firebase.local`).slice(0, 254);
-  const clampedLevel = Math.max(1, Math.min(100, Math.round(stats.level)));
   const playerId = derivePlayerId(user.uid);
-  const isVip = isVipPlayer(clampedLevel);
 
   // 1. Sync Cloud SQL via Bearer token
   if (hasFirebaseTokenMethod(user)) {
@@ -70,27 +121,55 @@ export async function syncFirebaseAndSqlProfile(
   // 2. Sync Firestore private user profile (/users/{uid}) & public directory (/playerDirectory/{playerId})
   if (!user.emailVerified) return;
   const userPath = `users/${user.uid}`;
-  const cleanAvatarId =
-    typeof stats.avatarPhotoId === 'string' && stats.avatarPhotoId.length <= 64 && (stats.avatarPhotoId === '' || isSafeId(stats.avatarPhotoId))
+  const cleanIncomingAvatarId =
+    typeof stats.avatarPhotoId === 'string' &&
+    stats.avatarPhotoId.length <= 64 &&
+    (stats.avatarPhotoId === '' || isSafeId(stats.avatarPhotoId))
       ? stats.avatarPhotoId
-      : undefined;
+      : '';
 
   try {
     const userRef = doc(db, 'users', user.uid);
     const snap = await getDoc(userRef);
+    const existingData = snap.exists() ? snap.data() : null;
+
+    const merged = mergeCloudAndLocalProfile(
+      existingData
+        ? {
+            totalXp: Number(existingData.totalXp ?? 0),
+            level: Number(existingData.level ?? 1),
+            played: Number(existingData.played ?? 0),
+            wins: Number(existingData.wins ?? 0),
+            avatarPhotoId: typeof existingData.avatarPhotoId === 'string' ? existingData.avatarPhotoId : '',
+          }
+        : null,
+      {
+        played: stats.played,
+        wins: stats.wins,
+        totalXp: stats.totalXp,
+        level: stats.level,
+        avatarPhotoId: cleanIncomingAvatarId,
+      }
+    );
+
+    const safeAvatarId =
+      merged.avatarPhotoId && isSafeId(merged.avatarPhotoId) && merged.avatarPhotoId.length <= 64
+        ? merged.avatarPhotoId
+        : '';
+
     const basePayload: Record<string, unknown> = {
       displayName,
       email,
       playerId,
-      totalXp: Math.max(0, Math.min(10000000, Math.round(stats.totalXp))),
-      level: clampedLevel,
-      isVip,
-      played: Math.max(0, Math.min(1000000, Math.round(stats.played))),
-      wins: Math.max(0, Math.min(stats.played, Math.round(stats.wins))),
+      totalXp: merged.totalXp,
+      level: merged.level,
+      isVip: merged.isVip,
+      played: merged.played,
+      wins: merged.wins,
       updatedAt: serverTimestamp(),
     };
-    if (cleanAvatarId !== undefined) {
-      basePayload.avatarPhotoId = cleanAvatarId;
+    if (safeAvatarId || stats.avatarPhotoId !== undefined) {
+      basePayload.avatarPhotoId = safeAvatarId;
     }
 
     if (!snap.exists()) {
@@ -105,14 +184,24 @@ export async function syncFirebaseAndSqlProfile(
 
     const dirRef = doc(db, 'playerDirectory', playerId);
     const dirSnap = await getDoc(dirRef);
+    const dirExisting = dirSnap.exists() ? dirSnap.data() : null;
+    const dirLevel = Math.max(
+      1,
+      Math.min(100, Math.max(merged.level, Math.round(Number(dirExisting?.level ?? 1) || 1)))
+    );
+    const dirAvatar =
+      safeAvatarId ||
+      (typeof dirExisting?.avatarPhotoId === 'string' && isSafeId(dirExisting.avatarPhotoId)
+        ? dirExisting.avatarPhotoId
+        : '');
     const dirPayload: Record<string, unknown> = {
       displayName,
-      level: clampedLevel,
-      isVip,
+      level: dirLevel,
+      isVip: isVipPlayer(dirLevel),
       updatedAt: serverTimestamp(),
     };
-    if (cleanAvatarId !== undefined) {
-      dirPayload.avatarPhotoId = cleanAvatarId;
+    if (dirAvatar || stats.avatarPhotoId !== undefined) {
+      dirPayload.avatarPhotoId = dirAvatar;
     }
     if (!dirSnap.exists()) {
       await setDoc(dirRef, {
@@ -426,22 +515,21 @@ export async function fetchCloudLeaderboard(): Promise<LeaderboardEntry[]> {
   const merged = new Map<string, LeaderboardEntry>();
 
   try {
-    const res = await fetch('/api/leaderboard');
-    if (res.ok) {
-      const json = (await res.json()) as {
-        entries?: Array<{
-          id: number;
-          displayName: string;
-          totalPoints: number;
-          gamesPlayed: number;
-          wins: number;
-          avatar: string;
-          badgeEn: string;
-          badgeAr: string;
-          updatedAt: string;
-        }>;
-      };
-      for (const row of json.entries ?? []) {
+    const res = await safeFetchJson<{
+      entries?: Array<{
+        id: number;
+        displayName: string;
+        totalPoints: number;
+        gamesPlayed: number;
+        wins: number;
+        avatar: string;
+        badgeEn: string;
+        badgeAr: string;
+        updatedAt: string;
+      }>;
+    }>('/api/leaderboard');
+    if (res.ok && res.data) {
+      for (const row of res.data.entries ?? []) {
         merged.set(row.displayName.toLowerCase(), {
           id: `sql_${row.id}`,
           name: row.displayName,

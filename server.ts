@@ -26,12 +26,19 @@ import {
   validateFeedbackPayload,
 } from './src/utils/feedback.ts';
 import {
-  derivePlayerId,
-  deriveSafeUidFromName,
   normalizeRoomCode,
   OnlineGameType,
 } from './src/utils/socialAndMultiplayer.ts';
 import { SocialMultiplayerHub } from './src/server/socialHub.ts';
+import {
+  SESSION_COOKIE_NAME,
+  ServerAuthStore,
+  buildClearSessionCookieHeader,
+  buildSessionCookieHeader,
+  parseCookieHeader,
+  signSessionToken,
+  verifySessionToken,
+} from './src/server/authStore.ts';
 
 dotenv.config();
 
@@ -56,45 +63,106 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
+async function withDbTimeout<T>(promise: Promise<T>, timeoutMs: number = 3500): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Database timeout')), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function isRequestSecure(req: express.Request): boolean {
+  if (req.secure) return true;
+  const proto = req.headers['x-forwarded-proto'];
+  if (typeof proto === 'string') {
+    return proto.split(',')[0].trim().toLowerCase() === 'https';
+  }
+  return false;
+}
+
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '35mb' }));
+
+  // Ensure malformed JSON payloads return JSON instead of Express HTML error pages
+  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (err && typeof err === 'object' && 'status' in err && req.path.startsWith('/api')) {
+      return res.status(400).json({ error: 'Invalid JSON request payload.' });
+    }
+    next(err);
+  });
 
   // Health probe
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
   });
 
-  // --- Custom Username & Secret Passcode Authentication ---
+  const authStore = new ServerAuthStore({
+    storageFile: path.resolve(__dirname, '.data', 'auth-accounts.json'),
+  });
+  // --- Authoritative Social, Friends, Private DMs & Online Playroom Hub ---
+  const socialHub = new SocialMultiplayerHub();
+
+  // --- Custom Email, Username & Password Authentication + Persistent Session ---
   app.post('/api/auth/login', async (req, res) => {
     try {
       const emailInput = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
       const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
       const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
 
-      if (!emailInput || !emailInput.includes('@')) {
-        return res.status(400).json({ error: 'Valid email address is required.' });
-      }
-      if (!username || username.length < 2) {
-        return res.status(400).json({ error: 'Username must be at least 2 characters.' });
-      }
-      if (!passcode || passcode.length < 4) {
-        return res.status(400).json({ error: 'Password must be at least 4 characters.' });
+      const authRes = authStore.loginOrRegister({
+        email: emailInput,
+        username,
+        passcode,
+      });
+
+      if (!authRes.ok) {
+        return res.status(authRes.status).json({ error: authRes.error });
       }
 
-      const uid = deriveSafeUidFromName(username);
-      const playerId = derivePlayerId(uid);
-      await getOrCreateUser(uid, emailInput, username);
+      const { account } = authRes;
+
+      // Sync to PostgreSQL when available, without blocking cross-device login if DB is cold/unavailable
+      try {
+        await withDbTimeout(getOrCreateUser(account.uid, account.email, account.displayName));
+      } catch (dbErr) {
+        console.warn('SQL profile sync skipped during login:', dbErr instanceof Error ? dbErr.message : dbErr);
+      }
+
+      socialHub.registerPlayer({
+        playerId: account.playerId,
+        uid: account.uid,
+        displayName: account.displayName,
+        level: 1,
+      });
+
+      const token = signSessionToken({
+        uid: account.uid,
+        playerId: account.playerId,
+        email: account.email,
+        displayName: account.displayName,
+      });
+
+      res.setHeader('Set-Cookie', buildSessionCookieHeader(token, isRequestSecure(req)));
+      res.setHeader('Cache-Control', 'no-store');
 
       res.json({
         ok: true,
+        token,
+        isNewAccount: authRes.isNewAccount,
         user: {
-          uid,
-          playerId,
-          email: emailInput,
-          displayName: username,
-          token: `token_${uid}_${Date.now()}`
-        }
+          uid: account.uid,
+          playerId: account.playerId,
+          email: account.email,
+          displayName: account.displayName,
+        },
       });
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : 'Authentication failed.';
@@ -102,8 +170,78 @@ async function startServer() {
     }
   });
 
-  // --- Authoritative Social, Friends, Private DMs & Online Playroom Hub ---
-  const socialHub = new SocialMultiplayerHub();
+  app.get('/api/auth/session', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const authHeader = req.headers.authorization;
+    let rawToken: string | undefined;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      rawToken = authHeader.slice('Bearer '.length).trim();
+    } else {
+      const cookies = parseCookieHeader(req.headers.cookie);
+      rawToken = cookies[SESSION_COOKIE_NAME];
+    }
+
+    const sessionUser = verifySessionToken(rawToken);
+    if (!sessionUser) {
+      return res.json({ ok: true, authenticated: false, user: null });
+    }
+
+    socialHub.registerPlayer({
+      playerId: sessionUser.playerId,
+      uid: sessionUser.uid,
+      displayName: sessionUser.displayName,
+      level: 1,
+    });
+
+    return res.json({
+      ok: true,
+      authenticated: true,
+      token: rawToken,
+      user: {
+        uid: sessionUser.uid,
+        playerId: sessionUser.playerId,
+        email: sessionUser.email,
+        displayName: sessionUser.displayName,
+      },
+    });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    res.setHeader('Set-Cookie', buildClearSessionCookieHeader(isRequestSecure(req)));
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true });
+  });
+
+  app.post('/api/auth/forgot/request', (req, res) => {
+    const emailInput = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+    const result = authStore.requestPasswordReset(emailInput);
+    if (!result.ok) {
+      return res.status(result.status).json({ error: result.error });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      email: result.email,
+      demoCode: result.code,
+      expiresInSeconds: result.expiresInSeconds,
+    });
+  });
+
+  app.post('/api/auth/forgot/reset', (req, res) => {
+    const emailInput = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+    const codeInput = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+    const newPasscode = typeof req.body?.newPasscode === 'string' ? req.body.newPasscode.trim() : '';
+    const result = authStore.resetPassword({
+      email: emailInput,
+      code: codeInput,
+      newPasscode,
+    });
+    if (!result.ok) {
+      return res.status(result.status).json({ error: result.error });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true });
+  });
 
   app.get('/api/social/player/:playerId', (req, res) => {
     const found = socialHub.lookupPlayerById(req.params.playerId);
@@ -335,11 +473,11 @@ async function startServer() {
 
   app.get('/api/leaderboard', async (_req, res) => {
     try {
-      const entries = await getTopLeaderboardSql(10);
+      const entries = await withDbTimeout(getTopLeaderboardSql(10));
       res.json({ entries });
     } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : 'Failed to fetch leaderboard.';
-      res.status(500).json({ error: msg });
+      console.warn('Leaderboard SQL fallback:', error instanceof Error ? error.message : error);
+      res.json({ entries: [] });
     }
   });
 
@@ -752,6 +890,20 @@ async function startServer() {
         requiresPaidKey: parsedErr.requiresPaidKey,
       });
     }
+  });
+
+  // Ensure unknown /api/* routes ALWAYS return JSON rather than SPA HTML
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  // JSON error handler for any uncaught Express API errors
+  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (req.path.startsWith('/api')) {
+      const msg = err instanceof Error ? err.message : 'Internal server error.';
+      return res.status(500).json({ error: msg });
+    }
+    next(err);
   });
 
   // Frontend middleware / static serving

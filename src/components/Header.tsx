@@ -3,7 +3,7 @@ import { Language, translations } from '../locales/translations';
 import { sfx } from '../utils/audio';
 import { bgm } from '../utils/bgm';
 import { MUSIC_TRACKS, MusicTrackId } from '../utils/musicTracks';
-import { Globe, Volume2, VolumeX, Award, Palette, Sparkles, Home, LogOut, User, Music, Trophy, Target, Bot, LogIn, Play, Pause, ChevronDown, Sun, Moon, MessageSquare, Star, ShoppingBag, Users, Crown } from 'lucide-react';
+import { Globe, Volume2, VolumeX, Award, Palette, Sparkles, Home, LogOut, User, Music, Trophy, Target, Bot, LogIn, Play, Pause, ChevronDown, Sun, Moon, MessageSquare, Star, ShoppingBag, Users, Crown, Gift } from 'lucide-react';
 import logoImg from '../assets/images/portal_logo_1796078915660.jpg';
 import { NetworkPingBadge } from './NetworkPingBadge';
 import { NetworkQuality } from '../utils/storeAndDifficulty';
@@ -22,6 +22,8 @@ interface HeaderProps {
   onOpenStats: () => void;
   onOpenLeaderboard?: () => void;
   onOpenMissions?: () => void;
+  onOpenDailyRewards?: () => void;
+  hasClaimableDailyReward?: boolean;
   onOpenAiStudio?: () => void;
   onOpenAiMusic?: () => void;
   onOpenAuth?: () => void;
@@ -41,6 +43,7 @@ interface HeaderProps {
   activeGameId: string | null;
   currentUser: string | null;
   profileLevel?: number;
+  isVipActive?: boolean;
   avatarUrl?: string | null;
   onLogout: () => void;
 }
@@ -57,6 +60,8 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenStats,
   onOpenLeaderboard,
   onOpenMissions,
+  onOpenDailyRewards,
+  hasClaimableDailyReward = false,
   onOpenAiStudio,
   onOpenAiMusic,
   onOpenAuth,
@@ -71,6 +76,7 @@ export const Header: React.FC<HeaderProps> = ({
   activeGameId,
   currentUser,
   profileLevel = 1,
+  isVipActive,
   avatarUrl = null,
   onLogout,
 }) => {
@@ -185,6 +191,32 @@ export const Header: React.FC<HeaderProps> = ({
             >
               <Bot className="w-4 h-4 text-violet-400" />
               <span className="hidden 2xl:inline">{lang === 'ar' ? 'استوديو AI' : 'AI Studio'}</span>
+            </button>
+          )}
+
+          {/* 7-Day Daily Rewards Button */}
+          {onOpenDailyRewards && (
+            <button
+              type="button"
+              data-testid="header-daily-rewards-btn"
+              onClick={() => {
+                sfx.playClick();
+                onOpenDailyRewards();
+              }}
+              title={lang === 'ar' ? 'مكافآت الدخول اليومي (7 أيام)' : '7-Day Daily Login Rewards'}
+              className={`relative px-2.5 py-2 rounded-xl ${
+                theme === 'light'
+                  ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-300'
+                  : 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border-amber-500/35'
+              } border transition flex items-center gap-1.5 text-xs font-extrabold shrink-0 whitespace-nowrap cursor-pointer`}
+            >
+              <Gift className="w-4 h-4 text-amber-400" />
+              <span className="hidden xl:inline">{lang === 'ar' ? 'المكافآت' : 'Rewards'}</span>
+              {hasClaimableDailyReward && (
+                <span className="px-1.5 py-0.5 rounded bg-emerald-500 text-slate-950 text-[9px] font-black leading-none">
+                  {lang === 'ar' ? 'جديد' : 'NEW'}
+                </span>
+              )}
             </button>
           )}
 
@@ -561,11 +593,12 @@ export const Header: React.FC<HeaderProps> = ({
             <PlayerNameBadge
               name={currentUser || t.stats}
               level={profileLevel}
+              isVip={isVipActive ?? isVipPlayer(profileLevel)}
               compact
               className="hidden md:inline-flex"
               nameClassName="max-w-[100px]"
             />
-            {isVipPlayer(profileLevel) && (
+            {(isVipActive ?? isVipPlayer(profileLevel)) && (
               <Crown className="w-3.5 h-3.5 text-amber-400 fill-amber-400 md:hidden shrink-0" />
             )}
             <span

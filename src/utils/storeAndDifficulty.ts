@@ -2,7 +2,19 @@ import { calculateStageRewardPoints } from './stageProgression';
 
 export type DifficultyLevel = 'easy' | 'medium' | 'challenging';
 
-export type PowerUpId = 'hint' | 'skip' | 'extraTime' | 'freezeTime' | 'doublePoints';
+export type PowerUpId =
+  | 'hint'
+  | 'skip'
+  | 'extraTime'
+  | 'freezeTime'
+  | 'shadowShield'
+  | 'turnSteal'
+  | 'doublePoints';
+
+export const SHADOW_SHIELD_DURATION_MS = 3000;
+export const TURN_STEAL_COST = 5000;
+export const TURN_STEAL_MAX_USES_24H = 2;
+export const TURN_STEAL_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 export interface PowerUpDefinition {
   id: PowerUpId;
@@ -14,6 +26,7 @@ export interface PowerUpDefinition {
   badgeEn: string;
   badgeAr: string;
   durationMs?: number;
+  dailyLimit?: number;
 }
 
 export const POWER_UP_CATALOG: PowerUpDefinition[] = [
@@ -56,6 +69,28 @@ export const POWER_UP_CATALOG: PowerUpDefinition[] = [
     descAr: 'يوقف عداد الوقت والتهديدات لمدة 10 ثوانٍ لتمنحك فرصة للتفكير.',
     badgeEn: '10s Freeze',
     badgeAr: 'تجميد 10ث',
+  },
+  {
+    id: 'shadowShield',
+    cost: 1500,
+    titleEn: 'Shadow Shield (3s)',
+    titleAr: 'درع الظل (3 ثوانٍ)',
+    descEn: 'Cloaks you in shadow energy for 3 seconds in Shadow Stealth, blocking all guard detection cones.',
+    descAr: 'يمنحك درع ظل خفي لمدة 3 ثوانٍ في لعبة التسلل الخفي يحميك من أعين الحراس.',
+    badgeEn: '3s Stealth Shield',
+    badgeAr: 'درع 3 ثوانٍ',
+    durationMs: SHADOW_SHIELD_DURATION_MS,
+  },
+  {
+    id: 'turnSteal',
+    cost: TURN_STEAL_COST,
+    titleEn: 'Turn Steal (XO)',
+    titleAr: 'سرقة الدور (XO)',
+    descEn: "Take over your opponent's turn in XO and place their mark anywhere you choose (Max 2 uses / 24h).",
+    descAr: 'استولِ على دور خصمك في لعبة إكس أو وضع علامته في الخانة التي تختارها (حد أقصى مرتين كل 24 ساعة).',
+    badgeEn: 'Max 2 / 24h',
+    badgeAr: 'حد مرتين / 24س',
+    dailyLimit: TURN_STEAL_MAX_USES_24H,
   },
   {
     id: 'doublePoints',
@@ -118,15 +153,23 @@ export const DIFFICULTY_CONFIGS: Record<DifficultyLevel, DifficultyConfig> = {
   },
 };
 
+export interface PlayerStoreInventory {
+  hint: number;
+  skip: number;
+  extraTime: number;
+  freezeTime: number;
+  shadowShield: number;
+  turnSteal: number;
+}
+
 export interface PlayerStoreState {
   walletPoints: number;
-  inventory: {
-    hint: number;
-    skip: number;
-    extraTime: number;
-    freezeTime: number;
-  };
+  inventory: PlayerStoreInventory;
   doublePointsExpiresAt: number; // epoch ms, 0 if inactive
+  turnStealUsageTimestamps: number[]; // epoch ms of Turn Steal activations in rolling 24h cycle
+  vipExpiresAt: number; // epoch ms from daily rewards or perks, 0 if inactive
+  stageSkips: number; // banked stage skips (e.g., from Day 2 daily reward)
+  unlockedCustomFeatures: string[]; // perks unlocked via Day 4 custom feature selection
   difficulty: DifficultyLevel;
   updatedAt: string;
 }
@@ -141,8 +184,14 @@ export function createDefaultStoreState(): PlayerStoreState {
       skip: 0,
       extraTime: 1,
       freezeTime: 0,
+      shadowShield: 1,
+      turnSteal: 0,
     },
     doublePointsExpiresAt: 0,
+    turnStealUsageTimestamps: [],
+    vipExpiresAt: 0,
+    stageSkips: 0,
+    unlockedCustomFeatures: [],
     difficulty: 'medium',
     updatedAt: new Date(0).toISOString(),
   };
@@ -157,6 +206,43 @@ export function getDoublePointsRemainingMs(state: PlayerStoreState, nowMs: numbe
 
 export function getScoreMultiplier(state: PlayerStoreState, nowMs: number = Date.now()): number {
   return getDoublePointsRemainingMs(state, nowMs) > 0 ? 2 : 1;
+}
+
+export function getActiveTurnStealTimestamps(
+  state: PlayerStoreState,
+  nowMs: number = Date.now()
+): number[] {
+  const cutoff = nowMs - TURN_STEAL_WINDOW_MS;
+  return (state.turnStealUsageTimestamps || [])
+    .filter((ts) => typeof ts === 'number' && Number.isFinite(ts) && ts > cutoff && ts <= nowMs + 60_000)
+    .sort((a, b) => a - b);
+}
+
+export function getTurnStealRemainingUses(
+  state: PlayerStoreState,
+  nowMs: number = Date.now()
+): number {
+  const usedCount = getActiveTurnStealTimestamps(state, nowMs).length;
+  return Math.max(0, TURN_STEAL_MAX_USES_24H - usedCount);
+}
+
+export function getTurnStealNextResetMs(
+  state: PlayerStoreState,
+  nowMs: number = Date.now()
+): number {
+  const active = getActiveTurnStealTimestamps(state, nowMs);
+  if (active.length < TURN_STEAL_MAX_USES_24H) return 0;
+  const oldestActive = active[0];
+  return Math.max(0, oldestActive + TURN_STEAL_WINDOW_MS - nowMs);
+}
+
+export function getVipRemainingMs(state: PlayerStoreState, nowMs: number = Date.now()): number {
+  if (!state.vipExpiresAt || state.vipExpiresAt <= nowMs) return 0;
+  return state.vipExpiresAt - nowMs;
+}
+
+export function hasTimedVipAccess(state: PlayerStoreState, nowMs: number = Date.now()): boolean {
+  return getVipRemainingMs(state, nowMs) > 0;
 }
 
 export function purchasePowerUp(
@@ -205,11 +291,31 @@ export function consumePowerUp(
   state: PlayerStoreState,
   itemId: Exclude<PowerUpId, 'doublePoints'>,
   nowMs: number = Date.now()
-): { ok: boolean; nextState: PlayerStoreState } {
+): { ok: boolean; nextState: PlayerStoreState; reason?: 'no_inventory' | 'daily_limit' } {
   const currentCount = state.inventory[itemId] || 0;
   if (currentCount <= 0) {
-    return { ok: false, nextState: state };
+    return { ok: false, nextState: state, reason: 'no_inventory' };
   }
+
+  if (itemId === 'turnSteal') {
+    const activeTimestamps = getActiveTurnStealTimestamps(state, nowMs);
+    if (activeTimestamps.length >= TURN_STEAL_MAX_USES_24H) {
+      return { ok: false, nextState: state, reason: 'daily_limit' };
+    }
+    return {
+      ok: true,
+      nextState: {
+        ...state,
+        inventory: {
+          ...state.inventory,
+          turnSteal: currentCount - 1,
+        },
+        turnStealUsageTimestamps: [...activeTimestamps, nowMs],
+        updatedAt: new Date(nowMs).toISOString(),
+      },
+    };
+  }
+
   return {
     ok: true,
     nextState: {
@@ -293,11 +399,27 @@ export function loadStoreState(user: string | null): PlayerStoreState {
         skip: Math.max(0, Math.round(parsed.inventory?.skip ?? defaults.inventory.skip)),
         extraTime: Math.max(0, Math.round(parsed.inventory?.extraTime ?? defaults.inventory.extraTime)),
         freezeTime: Math.max(0, Math.round(parsed.inventory?.freezeTime ?? defaults.inventory.freezeTime)),
+        shadowShield: Math.max(0, Math.round(parsed.inventory?.shadowShield ?? defaults.inventory.shadowShield)),
+        turnSteal: Math.max(0, Math.round(parsed.inventory?.turnSteal ?? defaults.inventory.turnSteal)),
       },
       doublePointsExpiresAt:
         typeof parsed.doublePointsExpiresAt === 'number' && Number.isFinite(parsed.doublePointsExpiresAt)
           ? parsed.doublePointsExpiresAt
           : 0,
+      turnStealUsageTimestamps: Array.isArray(parsed.turnStealUsageTimestamps)
+        ? parsed.turnStealUsageTimestamps.filter((n): n is number => typeof n === 'number' && Number.isFinite(n))
+        : [],
+      vipExpiresAt:
+        typeof parsed.vipExpiresAt === 'number' && Number.isFinite(parsed.vipExpiresAt)
+          ? parsed.vipExpiresAt
+          : 0,
+      stageSkips:
+        typeof parsed.stageSkips === 'number' && Number.isFinite(parsed.stageSkips) && parsed.stageSkips >= 0
+          ? Math.floor(parsed.stageSkips)
+          : 0,
+      unlockedCustomFeatures: Array.isArray(parsed.unlockedCustomFeatures)
+        ? parsed.unlockedCustomFeatures.filter((id): id is string => typeof id === 'string')
+        : [],
       difficulty: validDiff,
       updatedAt: parsed.updatedAt || defaults.updatedAt,
     };
@@ -366,6 +488,14 @@ export function formatCountdownMmSs(totalSeconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+export function formatCountdownHhMmSs(totalSeconds: number): string {
+  const clamped = Math.max(0, Math.floor(totalSeconds));
+  const hrs = Math.floor(clamped / 3600);
+  const mins = Math.floor((clamped % 3600) / 60);
+  const secs = clamped % 60;
+  return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
 // --- Network & Ping Quality Classifier ---
 
 export type NetworkQuality = 'excellent' | 'good' | 'fair' | 'offline';
@@ -384,6 +514,21 @@ export interface GamePowerUpProps {
   hintTick?: number;
   skipTick?: number;
   extraTimeTick?: number;
+  shadowShieldTick?: number;
+  shadowShieldOwned?: number;
+  onActivateShadowShield?: () => void;
+  turnStealOwned?: number;
+  turnStealRemainingToday?: number;
+  turnStealResetMs?: number;
+  onExecuteTurnSteal?: () => { ok: boolean; reason?: 'no_inventory' | 'daily_limit' };
+  onOpenStore?: () => void;
+  onShake?: () => void;
+  network?: {
+    isOnline: boolean;
+    pingMs: number | null;
+    quality: NetworkQuality;
+    refreshPing: () => void;
+  };
   currentLevel?: number;
   unlockedLevel?: number;
   onSelectStage?: (level: number) => void;

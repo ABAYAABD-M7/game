@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { Language, translations } from '../locales/translations';
 import { sfx } from '../utils/audio';
+import { safeFetchJson } from '../utils/safeFetch';
 import {
   FeedbackCategory,
   FeedbackItem,
@@ -126,17 +127,14 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
     setIsLoadingFeedbacks(true);
     try {
       const passcode = localStorage.getItem('ilyas_owner_passcode') || 'ilyas2026';
-      const res = await fetch('/api/feedback', {
+      const res = await safeFetchJson<{ feedbacks?: FeedbackItem[] }>('/api/feedback', {
         headers: {
           'x-owner-passcode': passcode,
           'x-owner-email': 'aza12ghmi80@gmail.com',
         },
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.feedbacks)) {
-          setOwnerFeedbacks(data.feedbacks);
-        }
+      if (res.ok && res.data && Array.isArray(res.data.feedbacks)) {
+        setOwnerFeedbacks(res.data.feedbacks);
       }
     } catch {
       // ignore fetch errors
@@ -214,20 +212,19 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
         message: message.trim(),
       };
 
-      const res = await fetch('/api/feedback', {
+      const res = await safeFetchJson<{ feedback?: FeedbackItem; error?: string }>('/api/feedback', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
 
       if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.error || 'Failed to submit feedback');
+        throw new Error(res.error || res.data?.error || 'Failed to submit feedback');
       }
 
-      const resJson = await res.json();
-      if (resJson.feedback) {
-        setOwnerFeedbacks((prev) => [resJson.feedback, ...prev]);
+      if (res.data?.feedback) {
+        const createdFeedback = res.data.feedback;
+        setOwnerFeedbacks((prev) => [createdFeedback, ...prev]);
       }
 
       sfx.playSuccess();

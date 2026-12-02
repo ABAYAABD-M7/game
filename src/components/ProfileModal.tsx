@@ -73,6 +73,7 @@ interface ProfileModalProps {
   achievementsVersion: number;
   arcadeVersion?: number;
   playerId?: string;
+  isVip?: boolean;
   onGalleryUpdated?: (nextGallery: PersonalGalleryState) => void;
   onSyncGalleryEntry?: (entry: {
     photoId: string;
@@ -130,6 +131,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   achievementsVersion,
   arcadeVersion = 0,
   playerId,
+  isVip,
   onGalleryUpdated,
   onSyncGalleryEntry,
 }) => {
@@ -437,6 +439,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 <PlayerNameBadge
                   name={currentUser || (isArabic ? 'ضيف' : 'Guest')}
                   level={progress.level}
+                  isVip={isVip}
                   nameClassName="font-semibold text-amber-500"
                 />
                 <span aria-hidden="true">·</span>

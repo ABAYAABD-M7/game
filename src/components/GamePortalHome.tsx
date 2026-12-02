@@ -42,6 +42,7 @@ import {
   Gauge,
   Users,
   Crown,
+  Gift,
 } from 'lucide-react';
 import { DIFFICULTY_CONFIGS, DifficultyLevel } from '../utils/storeAndDifficulty';
 
@@ -54,6 +55,8 @@ interface GamePortalHomeProps {
   onChangeDifficulty?: (diff: DifficultyLevel) => void;
   walletPoints?: number;
   onOpenStore?: () => void;
+  onOpenDailyRewards?: () => void;
+  hasClaimableDailyReward?: boolean;
   onOpenPlayroom?: () => void;
   onSelectGame: (gameId: string) => void;
   onOpenLeaderboard?: () => void;
@@ -122,6 +125,8 @@ export const GamePortalHome: React.FC<GamePortalHomeProps> = ({
   onChangeDifficulty,
   walletPoints = 0,
   onOpenStore,
+  onOpenDailyRewards,
+  hasClaimableDailyReward = false,
   onOpenPlayroom,
   onSelectGame,
   onOpenLeaderboard,
@@ -379,6 +384,29 @@ export const GamePortalHome: React.FC<GamePortalHomeProps> = ({
               >
                 <ShoppingBag className="w-4 h-4 text-amber-400 shrink-0" />
                 <span dir="auto">{lang === 'ar' ? `المتجر (${walletPoints.toLocaleString()})` : `Store (${walletPoints.toLocaleString()})`}</span>
+              </button>
+            )}
+            {onOpenDailyRewards && (
+              <button
+                type="button"
+                data-testid="hero-daily-rewards-btn"
+                onClick={() => {
+                  sfx.playClick();
+                  onOpenDailyRewards();
+                }}
+                className={`px-4 py-2.5 rounded-2xl ${
+                  isLight
+                    ? 'bg-emerald-100 hover:bg-emerald-200 text-emerald-900 border-emerald-300'
+                    : 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border-emerald-500/40'
+                } font-bold text-xs sm:text-sm border shadow-lg flex items-center justify-center gap-2 transition cursor-pointer whitespace-nowrap`}
+              >
+                <Gift className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>{lang === 'ar' ? 'المكافآت اليومية (7 أيام)' : '7-Day Rewards'}</span>
+                {hasClaimableDailyReward && (
+                  <span className="px-1.5 py-0.5 rounded bg-amber-400 text-slate-950 text-[10px] font-black leading-none">
+                    !
+                  </span>
+                )}
               </button>
             )}
             {onOpenFeedback && (

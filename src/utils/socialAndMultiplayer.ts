@@ -95,8 +95,14 @@ export const VIP_MIN_LEVEL = 100;
 const PLAYER_ID_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{3,32}$/;
 
-export function isVipPlayer(level: number): boolean {
-  return Number.isFinite(level) && Math.floor(level) >= VIP_MIN_LEVEL;
+export function isVipPlayer(
+  level: number,
+  vipExpiresAt: number = 0,
+  nowMs: number = Date.now()
+): boolean {
+  const levelVip = Number.isFinite(level) && Math.floor(level) >= VIP_MIN_LEVEL;
+  const timedVip = typeof vipExpiresAt === 'number' && Number.isFinite(vipExpiresAt) && vipExpiresAt > nowMs;
+  return levelVip || timedVip;
 }
 
 export function normalizePlayerId(raw: string): string {

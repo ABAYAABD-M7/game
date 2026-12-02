@@ -1,12 +1,33 @@
 import React, { useState } from 'react';
+import { signInWithPopup, User as FirebaseUser } from 'firebase/auth';
+import { auth, ensureAuthPersistence, googleAuthProvider } from '../lib/firebase';
 import { Language, translations } from '../locales/translations';
 import { sfx } from '../utils/audio';
+import { isStaticHostResponse, isWebKitPatternError, safeFetchJson } from '../utils/safeFetch';
+import {
+  loginOrRegisterLocalFallback,
+  requestLocalRecoveryFallback,
+  resetLocalPasswordFallback,
+  sanitizeAuthErrorMessage,
+} from '../utils/localAuthFallback';
 import { KeyRound, User, Mail, Check, Loader2, ShieldAlert, Lock, ArrowLeft } from 'lucide-react';
 import logoImg from '../assets/images/portal_logo_1796078915660.jpg';
 
+export interface ServerAuthUser {
+  uid: string;
+  playerId: string;
+  email: string;
+  displayName: string;
+}
+
 interface AuthModalProps {
   lang: Language;
-  onAuthenticate: (displayUser: string, firebaseUser?: any | null) => void;
+  onAuthenticate: (
+    displayUser: string,
+    firebaseUser?: FirebaseUser | null,
+    sessionToken?: string | null,
+    serverUser?: ServerAuthUser | null
+  ) => void;
   theme?: string;
 }
 
@@ -18,6 +39,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const t = translations[lang];
   const isArabic = lang === 'ar';
   const [loading, setLoading] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
@@ -44,69 +66,176 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       return;
     }
     if (!cleanUser || cleanUser.length < 2) {
-      setError(isArabic ? 'يرجى إدخال اسم مستخدم صالح (حرفين على الأقل)' : 'Please enter a valid username (at least 2 chars)');
+      setError(
+        isArabic
+          ? 'يرجى إدخال اسم مستخدم صالح (حرفين على الأقل)'
+          : 'Please enter a valid username (at least 2 chars)'
+      );
       return;
     }
     if (!cleanPass || cleanPass.length < 4) {
-      setError(isArabic ? 'كلمة المرور يجب أن تكون 4 أحرف على الأقل' : 'Password must be at least 4 characters');
+      setError(
+        isArabic
+          ? 'كلمة المرور يجب أن تكون 4 أحرف على الأقل'
+          : 'Password must be at least 4 characters'
+      );
       return;
     }
 
     sfx.playClick();
     setError('');
+    setNotice('');
     setLoading(true);
 
     try {
-      const res = await fetch('/api/auth/login', {
+      const result = await safeFetchJson<{
+        ok?: boolean;
+        token?: string;
+        user?: ServerAuthUser;
+        error?: string;
+      }>('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: cleanEmail, username: cleanUser, passcode: cleanPass }),
       });
 
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Authentication failed');
+      if (!result.ok || !result.data?.user) {
+        if (isStaticHostResponse(result) || (result.error && isWebKitPatternError(result.error))) {
+          const fallbackRes = await loginOrRegisterLocalFallback({
+            email: cleanEmail,
+            username: cleanUser,
+            passcode: cleanPass,
+          });
+          if (!fallbackRes.ok) {
+            throw new Error(
+              fallbackRes.error.includes('Incorrect password')
+                ? isArabic
+                  ? 'كلمة المرور غير صحيحة لهذا البريد الإلكتروني.'
+                  : 'Incorrect password for this email.'
+                : fallbackRes.error
+            );
+          }
+          sfx.playSuccess();
+          const verifiedName = fallbackRes.user.displayName || cleanUser;
+          localStorage.setItem('ilyas_chat_username', verifiedName);
+          localStorage.setItem('ilyas_chat_email', fallbackRes.user.email || cleanEmail);
+          localStorage.setItem('ilyas_auth_mode', 'server');
+          onAuthenticate(verifiedName, null, null, fallbackRes.user);
+          return;
+        }
+        throw new Error(result.error || (isArabic ? 'فشل تسجيل الدخول' : 'Authentication failed'));
       }
 
       sfx.playSuccess();
-      localStorage.setItem('ilyas_chat_username', cleanUser);
-      localStorage.setItem('ilyas_chat_email', cleanEmail);
-      onAuthenticate(cleanUser, data.user);
+      const verifiedName = result.data.user.displayName || cleanUser;
+      localStorage.setItem('ilyas_chat_username', verifiedName);
+      localStorage.setItem('ilyas_chat_email', result.data.user.email || cleanEmail);
+      localStorage.setItem('ilyas_auth_mode', 'server');
+      onAuthenticate(verifiedName, null, result.data.token || null, result.data.user);
     } catch (err: unknown) {
       sfx.playError();
       const raw = err instanceof Error ? err.message : String(err);
-      setError(
-        isArabic
-          ? `فشل المصادقة: ${raw}`
-          : `Authentication failed: ${raw}`
-      );
+      const safeMsg = sanitizeAuthErrorMessage(raw, isArabic);
+      setError(isArabic ? `فشل المصادقة: ${safeMsg}` : `Authentication failed: ${safeMsg}`);
     } finally {
       setLoading(false);
     }
   };
 
-  const handleSendRecoveryCode = (e: React.FormEvent) => {
+  const handleGoogleLogin = async () => {
+    sfx.playClick();
+    setError('');
+    setNotice('');
+    setGoogleLoading(true);
+    try {
+      await ensureAuthPersistence();
+      const cred = await signInWithPopup(auth, googleAuthProvider);
+      const user = cred.user;
+      const displayName =
+        user.displayName || user.email?.split('@')[0] || `Player_${user.uid.slice(0, 6)}`;
+      localStorage.setItem('ilyas_chat_username', displayName);
+      if (user.email) {
+        localStorage.setItem('ilyas_chat_email', user.email);
+      }
+      localStorage.setItem('ilyas_auth_mode', 'firebase');
+      sfx.playSuccess();
+      onAuthenticate(displayName, user, null, null);
+    } catch (err: unknown) {
+      sfx.playError();
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setError(isArabic ? 'تم إلغاء نافذة تسجيل الدخول بـ Google.' : 'Google sign-in popup was closed.');
+      } else if (code === 'auth/unauthorized-domain') {
+        setError(
+          isArabic
+            ? 'هذا النطاق غير مضاف في Authorized domains داخل إعدادات Firebase Authentication.'
+            : 'This domain is not listed under Firebase Authentication Authorized domains.'
+        );
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        setError(isArabic ? `تعذر تسجيل الدخول بـ Google: ${msg}` : `Google sign-in failed: ${msg}`);
+      }
+    } finally {
+      setGoogleLoading(false);
+    }
+  };
+
+  const handleSendRecoveryCode = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanEmail = recoveryEmail.trim();
     if (!cleanEmail || !cleanEmail.includes('@')) {
-      setError(isArabic ? 'يرجى إدخال بريد إلكتروني مسجل صالح' : 'Please enter a valid registered email');
+      setError(
+        isArabic
+          ? 'يرجى إدخال بريد إلكتروني مسجل صالح'
+          : 'Please enter a valid registered email'
+      );
       return;
     }
     sfx.playClick();
     setError('');
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
-    setGeneratedCode(code);
-    setRecoveryStep('verify');
-    setNotice(
-      isArabic
-        ? `تم إرسال رمز التحقق إلى ${cleanEmail}. (رمز التجربة: ${code})`
-        : `Verification code sent to ${cleanEmail}. (Demo Code: ${code})`
-    );
+    setLoading(true);
+    try {
+      const res = await safeFetchJson<{ ok?: boolean; demoCode?: string; error?: string }>(
+        '/api/auth/forgot/request',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: cleanEmail }),
+        }
+      );
+
+      let code = res.data?.demoCode;
+      if (!res.ok || !code) {
+        if (isStaticHostResponse(res)) {
+          const localRec = requestLocalRecoveryFallback(cleanEmail);
+          if (!localRec.ok) {
+            throw new Error(localRec.error);
+          }
+          code = localRec.code;
+        } else {
+          throw new Error(res.error || 'Could not generate recovery code.');
+        }
+      }
+
+      setGeneratedCode(code);
+      setRecoveryStep('verify');
+      setNotice(
+        isArabic
+          ? `تم إرسال رمز التحقق إلى ${cleanEmail}. (رمز التحقق: ${code})`
+          : `Verification code sent to ${cleanEmail}. (Code: ${code})`
+      );
+    } catch (err: unknown) {
+      sfx.playError();
+      const raw = err instanceof Error ? err.message : 'Failed to request recovery code.';
+      setError(sanitizeAuthErrorMessage(raw, isArabic));
+    } finally {
+      setLoading(false);
+    }
   };
 
   const handleVerifyCode = (e: React.FormEvent) => {
     e.preventDefault();
-    if (verificationCode.trim() !== generatedCode) {
+    if (!verificationCode.trim() || verificationCode.trim() !== generatedCode) {
       setError(isArabic ? 'رمز التحقق غير صحيح' : 'Incorrect verification code');
       sfx.playError();
       return;
@@ -117,19 +246,61 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setRecoveryStep('reset');
   };
 
-  const handleResetPassword = (e: React.FormEvent) => {
+  const handleResetPassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newPasscode || newPasscode.length < 4) {
-      setError(isArabic ? 'كلمة المرور الجديدة يجب أن تكون 4 أحرف على الأقل' : 'New password must be at least 4 characters');
+    if (!newPasscode || newPasscode.trim().length < 4) {
+      setError(
+        isArabic
+          ? 'كلمة المرور الجديدة يجب أن تكون 4 أحرف على الأقل'
+          : 'New password must be at least 4 characters'
+      );
       return;
     }
-    sfx.playSuccess();
-    setPasscode(newPasscode);
-    setMode('login');
-    setRecoveryStep('request');
-    setNotice(isArabic ? 'تم تحديث كلمة المرور بنجاح. يمكنك تسجيل الدخول الآن.' : 'Password reset successful. You can now login.');
-    setNewPasscode('');
-    setVerificationCode('');
+    setLoading(true);
+    setError('');
+    try {
+      const res = await safeFetchJson<{ ok?: boolean; error?: string }>('/api/auth/forgot/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: recoveryEmail.trim(),
+          code: verificationCode.trim(),
+          newPasscode: newPasscode.trim(),
+        }),
+      });
+      if (!res.ok) {
+        if (isStaticHostResponse(res)) {
+          const localReset = await resetLocalPasswordFallback({
+            email: recoveryEmail.trim(),
+            code: verificationCode.trim(),
+            newPasscode: newPasscode.trim(),
+          });
+          if (!localReset.ok) {
+            throw new Error(localReset.error);
+          }
+        } else {
+          throw new Error(res.error || 'Password reset failed.');
+        }
+      }
+      sfx.playSuccess();
+      setEmail(recoveryEmail.trim());
+      setPasscode(newPasscode.trim());
+      setMode('login');
+      setRecoveryStep('request');
+      setNotice(
+        isArabic
+          ? 'تم تحديث كلمة المرور بنجاح. يمكنك تسجيل الدخول الآن.'
+          : 'Password reset successful. You can now login.'
+      );
+      setNewPasscode('');
+      setVerificationCode('');
+    } catch (err: unknown) {
+      sfx.playError();
+      const raw = err instanceof Error ? err.message : 'Failed to reset password.';
+      setError(sanitizeAuthErrorMessage(raw, isArabic));
+    } finally {
+      setLoading(false);
+    }
   };
 
   const cardBg =
@@ -138,10 +309,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       : 'bg-slate-900 border-slate-800 text-slate-100';
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-xl flex items-center justify-center p-4">
-      <div className={`${cardBg} border rounded-3xl max-w-md w-full p-8 shadow-2xl relative animate-in fade-in zoom-in-95`}>
+    <div className="fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-xl flex items-center justify-center p-4 overflow-y-auto">
+      <div className={`${cardBg} border rounded-3xl max-w-md w-full p-7 sm:p-8 shadow-2xl relative animate-in fade-in zoom-in-95 my-auto`}>
         {/* Portal Logo Image */}
-        <div className="w-20 h-20 rounded-3xl overflow-hidden border-2 border-cyan-500/50 shadow-xl shadow-cyan-500/20 mx-auto mb-6 flex items-center justify-center bg-slate-950">
+        <div className="w-20 h-20 rounded-3xl overflow-hidden border-2 border-cyan-500/50 shadow-xl shadow-cyan-500/20 mx-auto mb-5 flex items-center justify-center bg-slate-950">
           <img src={logoImg} alt="Bawabat Al-A'ab Ilyas Logo" className="w-full h-full object-cover" />
         </div>
 
@@ -151,7 +322,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
         {mode === 'login' ? (
           <>
-            <p className={`text-center text-xs mb-6 leading-relaxed ${theme === 'light' ? 'text-slate-500' : 'text-slate-400'}`}>
+            <p className={`text-center text-xs mb-5 leading-relaxed ${theme === 'light' ? 'text-slate-500' : 'text-slate-400'}`}>
               {isArabic
                 ? 'أدخل بريدك الإلكتروني، اسم المستخدم، وكلمة المرور للوصول الدائم دون إعادة تسجيل.'
                 : 'Enter your email, username, and password for persistent arcade portal access.'}
@@ -170,7 +341,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
             )}
 
-            <form onSubmit={handleLogin} className="space-y-4">
+            <form onSubmit={handleLogin} noValidate className="space-y-3.5">
               <div className="space-y-1.5">
                 <label className="text-[11px] font-bold text-slate-400 block px-1">
                   {isArabic ? 'البريد الإلكتروني' : 'Email Address'}
@@ -245,7 +416,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     setError('');
                     setNotice('');
                   }}
-                  className="text-cyan-400 hover:underline font-bold"
+                  className="text-cyan-400 hover:underline font-bold cursor-pointer"
                 >
                   {isArabic ? 'هل نسيت كلمة المرور؟' : 'Forgot Password?'}
                 </button>
@@ -253,7 +424,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
               <button
                 type="submit"
-                disabled={loading}
+                disabled={loading || googleLoading}
                 data-testid="login-submit-btn"
                 className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 disabled:opacity-60 text-slate-950 font-extrabold text-sm shadow-xl shadow-cyan-500/20 transition flex items-center justify-center gap-2 cursor-pointer"
               >
@@ -261,6 +432,42 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 <span>{isArabic ? 'تسجيل الدخول / التسجيل' : 'Register & Login'}</span>
               </button>
             </form>
+
+            <div className="relative my-4 flex items-center justify-center">
+              <div className="w-full border-t border-slate-700/60" />
+              <span
+                className={`px-3 text-[11px] font-bold uppercase ${
+                  theme === 'light' ? 'bg-white text-slate-500' : 'bg-slate-900 text-slate-400'
+                }`}
+              >
+                {isArabic ? 'أو' : 'OR'}
+              </span>
+              <div className="w-full border-t border-slate-700/60" />
+            </div>
+
+            <button
+              type="button"
+              onClick={handleGoogleLogin}
+              disabled={loading || googleLoading}
+              data-testid="google-login-btn"
+              className={`w-full py-3 rounded-2xl border font-bold text-xs transition flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-60 ${
+                theme === 'light'
+                  ? 'bg-slate-50 hover:bg-slate-100 border-slate-300 text-slate-800'
+                  : 'bg-slate-950 hover:bg-slate-800 border-slate-700 text-slate-100'
+              }`}
+            >
+              {googleLoading ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    fill="#EA4335"
+                    d="M12 10.2v3.9h5.5c-.2 1.2-1.4 3.6-5.5 3.6-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.2.8 3.9 1.5l2.7-2.6C16.9 3 14.7 2 12 2 6.5 2 2 6.5 2 12s4.5 10 10 10c5.8 0 9.6-4.1 9.6-9.8 0-.7-.1-1.3-.2-2H12z"
+                  />
+                </svg>
+              )}
+              <span>{isArabic ? 'المتابعة عبر حساب Google' : 'Continue with Google'}</span>
+            </button>
           </>
         ) : (
           /* Forgot Password Recovery Flow */
@@ -273,7 +480,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   setError('');
                   setNotice('');
                 }}
-                className="inline-flex items-center gap-1 text-xs font-bold text-slate-400 hover:text-white"
+                className="inline-flex items-center gap-1 text-xs font-bold text-slate-400 hover:text-white cursor-pointer"
               >
                 <ArrowLeft className="w-4 h-4" />
                 <span>{isArabic ? 'العودة لتسجيل الدخول' : 'Back to Login'}</span>
@@ -297,7 +504,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             )}
 
             {recoveryStep === 'request' && (
-              <form onSubmit={handleSendRecoveryCode} className="space-y-4">
+              <form onSubmit={handleSendRecoveryCode} noValidate className="space-y-4">
                 <div className="space-y-1.5">
                   <label className="text-[11px] font-bold text-slate-400 block px-1">
                     {isArabic ? 'البريد الإلكتروني المسجل' : 'Registered Email Address'}
@@ -321,7 +528,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
                 <button
                   type="submit"
-                  className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-amber-500 to-orange-500 text-slate-950 font-black text-xs shadow-xl cursor-pointer"
+                  disabled={loading}
+                  className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-amber-500 to-orange-500 text-slate-950 font-black text-xs shadow-xl cursor-pointer disabled:opacity-60"
                 >
                   {isArabic ? 'إرسال رمز التحقق' : 'Send Verification Code'}
                 </button>
@@ -329,7 +537,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             )}
 
             {recoveryStep === 'verify' && (
-              <form onSubmit={handleVerifyCode} className="space-y-4">
+              <form onSubmit={handleVerifyCode} noValidate className="space-y-4">
                 <div className="space-y-1.5">
                   <label className="text-[11px] font-bold text-slate-400 block px-1">
                     {isArabic ? 'أدخل رمز التحقق (من 6 أرقام)' : 'Enter 6-Digit Code'}
@@ -362,7 +570,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             )}
 
             {recoveryStep === 'reset' && (
-              <form onSubmit={handleResetPassword} className="space-y-4">
+              <form onSubmit={handleResetPassword} noValidate className="space-y-4">
                 <div className="space-y-1.5">
                   <label className="text-[11px] font-bold text-slate-400 block px-1">
                     {isArabic ? 'كلمة المرور الجديدة' : 'New Password'}
@@ -386,7 +594,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
                 <button
                   type="submit"
-                  className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-cyan-500 to-blue-600 text-slate-950 font-black text-xs shadow-xl cursor-pointer"
+                  disabled={loading}
+                  className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-cyan-500 to-blue-600 text-slate-950 font-black text-xs shadow-xl cursor-pointer disabled:opacity-60"
                 >
                   {isArabic ? 'حفظ كلمة المرور الجديدة' : 'Reset Password'}
                 </button>

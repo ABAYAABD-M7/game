@@ -10,6 +10,8 @@ import {
   CheckCircle2,
   Coins,
   Sparkles,
+  Shield,
+  Repeat,
 } from 'lucide-react';
 import { Language } from '../locales/translations';
 import { sfx } from '../utils/audio';
@@ -17,8 +19,12 @@ import {
   POWER_UP_CATALOG,
   PlayerStoreState,
   PowerUpId,
+  TURN_STEAL_MAX_USES_24H,
+  formatCountdownHhMmSs,
   formatCountdownMmSs,
   getDoublePointsRemainingMs,
+  getTurnStealNextResetMs,
+  getTurnStealRemainingUses,
 } from '../utils/storeAndDifficulty';
 
 interface GameStoreModalProps {
@@ -37,6 +43,8 @@ const POWER_UP_ICONS: Record<PowerUpId, React.ReactNode> = {
   skip: <FastForward className="w-5 h-5 text-cyan-400" />,
   extraTime: <Clock className="w-5 h-5 text-emerald-400" />,
   freezeTime: <Snowflake className="w-5 h-5 text-sky-300" />,
+  shadowShield: <Shield className="w-5 h-5 text-violet-400" />,
+  turnSteal: <Repeat className="w-5 h-5 text-amber-400" />,
   doublePoints: <Zap className="w-5 h-5 text-violet-400" />,
 };
 
@@ -66,6 +74,8 @@ export const GameStoreModal: React.FC<GameStoreModalProps> = ({
 
   const doubleRemainingMs = getDoublePointsRemainingMs(storeState, nowMs);
   const doubleActive = doubleRemainingMs > 0;
+  const turnStealRemaining = getTurnStealRemainingUses(storeState, nowMs);
+  const turnStealResetMs = getTurnStealNextResetMs(storeState, nowMs);
 
   const handleBuy = (itemId: PowerUpId, title: string) => {
     const res = onPurchase(itemId);
@@ -192,13 +202,15 @@ export const GameStoreModal: React.FC<GameStoreModalProps> = ({
         <div className="p-5 sm:p-6 overflow-y-auto grid grid-cols-1 md:grid-cols-2 gap-4">
           {POWER_UP_CATALOG.map((item) => {
             const isDouble = item.id === 'doublePoints';
+            const isTurnSteal = item.id === 'turnSteal';
             const ownedCount =
               item.id === 'doublePoints'
                 ? doubleActive
                   ? 1
                   : 0
-                : storeState.inventory[item.id];
+                : storeState.inventory[item.id] ?? 0;
             const canAfford = storeState.walletPoints >= item.cost;
+            const canUseTurnSteal = !isTurnSteal || turnStealRemaining > 0;
 
             return (
               <div
@@ -230,7 +242,7 @@ export const GameStoreModal: React.FC<GameStoreModalProps> = ({
                       <p className={`text-xs mt-1 leading-relaxed ${isLight ? 'text-slate-600' : 'text-slate-400'}`}>
                         {isAr ? item.descAr : item.descEn}
                       </p>
-                      <div className="mt-2 flex items-center gap-2 text-xs text-slate-400">
+                      <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-slate-400">
                         <span>{isAr ? item.badgeAr : item.badgeEn}</span>
                         <span aria-hidden="true">·</span>
                         <span className="font-mono tabular-nums font-semibold text-amber-400">
@@ -246,6 +258,17 @@ export const GameStoreModal: React.FC<GameStoreModalProps> = ({
                             ? `المملوك: ${ownedCount}`
                             : `Owned: ${ownedCount}`}
                         </span>
+                        {isTurnSteal && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono tabular-nums font-semibold text-cyan-400" dir="ltr">
+                              {turnStealRemaining}/{TURN_STEAL_MAX_USES_24H} (24h)
+                              {turnStealRemaining === 0 && turnStealResetMs > 0
+                                ? ` · ${formatCountdownHhMmSs(Math.ceil(turnStealResetMs / 1000))}`
+                                : ''}
+                            </span>
+                          </>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -278,7 +301,7 @@ export const GameStoreModal: React.FC<GameStoreModalProps> = ({
                       : `Buy (${item.cost.toLocaleString()} pts)`}
                   </button>
 
-                  {isInsideGame && !isDouble && onUseInGame && ownedCount > 0 && (
+                  {isInsideGame && !isDouble && !isTurnSteal && onUseInGame && ownedCount > 0 && canUseTurnSteal && (
                     <button
                       type="button"
                       data-testid={`store-use-${item.id}`}

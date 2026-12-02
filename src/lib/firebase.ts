@@ -1,12 +1,72 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import {
+  Auth,
+  browserLocalPersistence,
+  browserPopupRedirectResolver,
+  getAuth,
+  GoogleAuthProvider,
+  indexedDBLocalPersistence,
+  initializeAuth,
+  inMemoryPersistence,
+  setPersistence,
+  User,
+} from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const auth = getAuth(app);
+
+function createPersistentAuth(): Auth {
+  if (typeof window === 'undefined') {
+    return getAuth(app);
+  }
+  try {
+    return initializeAuth(app, {
+      persistence: [indexedDBLocalPersistence, browserLocalPersistence, inMemoryPersistence],
+      popupRedirectResolver: browserPopupRedirectResolver,
+    });
+  } catch {
+    return getAuth(app);
+  }
+}
+
+export const auth = createPersistentAuth();
 export const googleAuthProvider = new GoogleAuthProvider();
+googleAuthProvider.setCustomParameters({ prompt: 'select_account' });
+
+let persistencePromise: Promise<void> | null = null;
+
+/**
+ * Ensures Firebase Auth persistence is configured with durable storage across
+ * page reloads and cross-tab sessions (IndexedDB -> localStorage -> in-memory fallback).
+ */
+export function ensureAuthPersistence(): Promise<void> {
+  if (typeof window === 'undefined') return Promise.resolve();
+  if (!persistencePromise) {
+    persistencePromise = setPersistence(auth, indexedDBLocalPersistence)
+      .catch(() => setPersistence(auth, browserLocalPersistence))
+      .catch(() => setPersistence(auth, inMemoryPersistence))
+      .then(() => undefined);
+  }
+  return persistencePromise;
+}
+
+/**
+ * Awaits initial Firebase Auth hydration so reload checks do not treat a
+ * still-hydrating persisted user as logged out.
+ */
+export async function waitForAuthReady(): Promise<User | null> {
+  try {
+    const readyFn = (auth as { authStateReady?: () => Promise<void> }).authStateReady;
+    if (typeof readyFn === 'function') {
+      await readyFn.call(auth);
+    }
+  } catch {
+    // ignore hydration wait failures
+  }
+  return auth.currentUser;
+}
 
 export enum OperationType {
   CREATE = 'create',

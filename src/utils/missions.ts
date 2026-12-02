@@ -162,6 +162,38 @@ export const addXp = (
   return getUserProgress(userEmail);
 };
 
+export const mergeCloudUserProgress = (
+  userEmail: string | null,
+  cloudTotalXp: number,
+  cloudCompletedCount: number = 0
+): UserProgress => {
+  const key = `ilyas_user_xp_${userEmail || 'guest'}`;
+  const current = getUserProgress(userEmail);
+  const safeCloudXp = Math.max(0, Math.round(Number(cloudTotalXp) || 0));
+  const safeCloudCompleted = Math.max(0, Math.round(Number(cloudCompletedCount) || 0));
+  const mergedXp = Math.max(current.totalXp, safeCloudXp);
+  const mergedCompleted = Math.max(current.completedMissionsCount, safeCloudCompleted);
+
+  if (
+    typeof window !== 'undefined' &&
+    (mergedXp !== current.totalXp || mergedCompleted !== current.completedMissionsCount)
+  ) {
+    try {
+      localStorage.setItem(
+        key,
+        JSON.stringify({
+          xp: mergedXp,
+          completedCount: mergedCompleted,
+        })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  return evaluateProfileProgress(mergedXp, mergedCompleted);
+};
+
 export const getDailyMissions = (userEmail: string | null): DailyMission[] => {
   if (typeof window === 'undefined') return [];
   const todayStr = new Date().toISOString().slice(0, 10);

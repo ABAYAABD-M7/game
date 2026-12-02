@@ -15,6 +15,7 @@ import {
   floatTo16BitBase64,
 } from '../utils/liveAudio';
 import { saveCloudAiCreation } from '../lib/firestoreSync';
+import { safeFetchJson } from '../utils/safeFetch';
 import {
   AudioLines,
   Bot,
@@ -203,7 +204,7 @@ export const AiStudio: React.FC<AiStudioProps> = ({
     setChatLoading(true);
 
     try {
-      const res = await fetch('/api/ai/chat', {
+      const res = await safeFetchJson<{ text?: string; error?: string }>('/api/ai/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -213,11 +214,10 @@ export const AiStudio: React.FC<AiStudioProps> = ({
           history: historyPayload,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setChatError(data.error || 'Chat request failed.');
+      if (!res.ok || !res.data) {
+        setChatError(res.error || res.data?.error || 'Chat request failed.');
       } else {
-        const replyText = String(data.text || '');
+        const replyText = String(res.data.text || '');
         setChatMessages((prev) => [
           ...prev,
           { id: `m_${Date.now()}`, role: 'model', text: replyText, model: chatModel },
@@ -246,7 +246,7 @@ export const AiStudio: React.FC<AiStudioProps> = ({
     setImageLoading(true);
 
     try {
-      const res = await fetch('/api/ai/image', {
+      const res = await safeFetchJson<{ imageDataUrl?: string; caption?: string; error?: string }>('/api/ai/image', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -257,12 +257,11 @@ export const AiStudio: React.FC<AiStudioProps> = ({
           mimeType: editSourceImage?.mimeType,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setImageError(data.error || 'Image generation failed.');
+      if (!res.ok || !res.data?.imageDataUrl) {
+        setImageError(res.error || res.data?.error || 'Image generation failed.');
       } else {
-        setGeneratedImageUrl(data.imageDataUrl);
-        setImageCaption(data.caption || '');
+        setGeneratedImageUrl(res.data.imageDataUrl);
+        setImageCaption(res.data.caption || '');
         sfx.playSuccess();
         onAiAction?.();
         saveCloudAiCreation(firebaseUser, {
@@ -288,7 +287,7 @@ export const AiStudio: React.FC<AiStudioProps> = ({
     setMusicLoading(true);
 
     try {
-      const res = await fetch('/api/ai/music', {
+      const res = await safeFetchJson<{ audioDataUrl?: string; lyrics?: string; error?: string }>('/api/ai/music', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -298,19 +297,18 @@ export const AiStudio: React.FC<AiStudioProps> = ({
           mimeType: musicRefImage?.mimeType,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setMusicError(data.error || 'Music generation failed.');
+      if (!res.ok || !res.data?.audioDataUrl) {
+        setMusicError(res.error || res.data?.error || 'Music generation failed.');
       } else {
-        setMusicAudioUrl(data.audioDataUrl);
-        setMusicLyrics(data.lyrics || '');
+        setMusicAudioUrl(res.data.audioDataUrl);
+        setMusicLyrics(res.data.lyrics || '');
         sfx.playSuccess();
         onAiAction?.();
         saveCloudAiCreation(firebaseUser, {
           kind: 'music',
           model: musicModel,
           prompt: trimmed,
-          summary: data.lyrics || 'Generated audio track',
+          summary: res.data.lyrics || 'Generated audio track',
         }).catch(() => {});
       }
     } catch {
@@ -329,7 +327,7 @@ export const AiStudio: React.FC<AiStudioProps> = ({
     setVideoLoading(true);
 
     try {
-      const res = await fetch('/api/ai/video', {
+      const res = await safeFetchJson<{ videoDataUrl?: string; videoUri?: string; error?: string }>('/api/ai/video', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -339,11 +337,10 @@ export const AiStudio: React.FC<AiStudioProps> = ({
           mimeType: videoRefImage?.mimeType,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setVideoError(data.error || 'Video generation failed.');
+      if (!res.ok || !res.data) {
+        setVideoError(res.error || res.data?.error || 'Video generation failed.');
       } else {
-        setVideoUrl(data.videoDataUrl || data.videoUri || null);
+        setVideoUrl(res.data.videoDataUrl || res.data.videoUri || null);
         sfx.playSuccess();
         onAiAction?.();
         saveCloudAiCreation(firebaseUser, {
@@ -483,16 +480,15 @@ export const AiStudio: React.FC<AiStudioProps> = ({
     setTranscribeError('');
     setTranscribeLoading(true);
     try {
-      const res = await fetch('/api/ai/transcribe', {
+      const res = await safeFetchJson<{ transcript?: string; error?: string }>('/api/ai/transcribe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ audioBase64, mimeType, lang }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setTranscribeError(data.error || 'Transcription failed.');
+      if (!res.ok || !res.data) {
+        setTranscribeError(res.error || res.data?.error || 'Transcription failed.');
       } else {
-        const text = String(data.transcript || '');
+        const text = String(res.data.transcript || '');
         setTranscribeResult(text);
         sfx.playSuccess();
         onAiAction?.();
